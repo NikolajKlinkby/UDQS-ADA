@@ -5,6 +5,8 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import get_context
 
+from .meta_helpers import RUN_METADATA, collect_run_metadata, write_run_metadata
+
 def progress_bar(iteration, total, prefix='', length=50, every=100):
     if iteration % every == 0 or iteration == total:
         filled_length = int(length * iteration // total)
@@ -75,7 +77,8 @@ def list_h5_datasets(h5_file, path="/"):
         if not full_path.startswith("/"):
             full_path = "/" + full_path
         obj_class = h5_file.get(full_path, getclass=True)
-        if obj_class == h5.Dataset and 'vds_metadata' not in full_path:
+        if obj_class == h5.Dataset and 'vds_metadata' not in full_path \
+                and not full_path.startswith('/' + RUN_METADATA + '/'):
             datasets.append(full_path)
 
     h5_file[path].visit(visitor)
@@ -351,6 +354,8 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                                 if 'step_'+ key in vds:
                                     del vds['step_'+key]
                                 vds.create_dataset('step_'+key, data=scan_val_dict[key][idx])
+                    # constant metadata, read again from all files of the run
+                    write_run_metadata(vds, collect_run_metadata(fileList), runnr)
                 print(f"Missing files loaded into the virtual dataset: {vds_file}")
                 return 1
         else:
@@ -415,4 +420,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                         del vds['step_'+key]
                         
                     vds.create_dataset('step_'+key, data=scan_val_dict[key][idx])
+
+        # constant metadata: settings, channel configuration, dataset attributes
+        write_run_metadata(vds, collect_run_metadata(fileList), runnr)
     return 1
