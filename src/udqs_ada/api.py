@@ -13,6 +13,7 @@ import warnings
 
 from .vds_helpers import (
     collect_from_meta,
+    progress_bar,
     list_h5_datasets,
     _create_virtual_file,
 )
@@ -27,7 +28,7 @@ from .scan_helpers import (
 )
 from .model_helpers import process_model_chunk
 from .limits import ensure_open_file_limit
-from .meta_helpers import attr_items, copy_run_metadata, merge_attr_lists, merge_dataset_attrs
+from .meta_helpers import copy_run_metadata, dataset_attr_records, merge_attr_lists, source_attrs
 
 
 def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_workers=1):
@@ -84,12 +85,9 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         # Metadata is read before the combined file is written: with a single run in the list
         # the combined file is the run's own virtual file, which is overwritten below.
         run_meta = h5.File(combined_vds + '.meta', 'w', driver='core', backing_store=False)
-        dset_attrs = {}
         for vfile in vds_files:
             with h5.File(vfile, 'r') as f:
                 copy_run_metadata(f, run_meta)
-                for dset_name in list_h5_datasets(f):
-                    dset_attrs.setdefault(dset_name, []).append(attr_items(f[dset_name]))
                 meta_grp = f["vds_metadata"]
                 vsource_meta_names = collect_from_meta(meta_grp)
                 for dataset_name in vsource_meta_names:
@@ -112,14 +110,16 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
                         if isinstance(dset, h5.Dataset):
                             arr = dset[()]
                             scan_val_dict.setdefault(dset_name, []).append(arr)
+        records = dataset_attr_records(run_meta) or {}
         with h5.File(combined_vds, "w") as vds:
             meta_grp = vds.require_group("vds_metadata")
-            for dataset_name, vsource_list in vsource_lists.items():
+            for n_done, (dataset_name, vsource_list) in enumerate(vsource_lists.items(), 1):
+                progress_bar(n_done, len(vsource_lists), prefix='Writing combined datasets', every=1)
                 layout_shape = (len(vsource_list),) + vsource_list[0].shape
                 layout = h5.VirtualLayout(shape=layout_shape, dtype=vsource_list[0].dtype)
                 for idx, vs in enumerate(vsource_list):
                     layout[idx] = vs
-                vds.create_virtual_dataset(dataset_name, layout)
+                merge_attr_lists(records.get(dataset_name.strip('/'), []), vds.create_virtual_dataset(dataset_name, layout))
                 # Record metadata describing the combined virtual sources
                 # so the combined VDS can be introspected or reconstructed
                 # later (e.g. filenames, dataset names, shapes, dtypes).
@@ -134,11 +134,8 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
                 ds_grp.create_dataset("dtypes", data=dtypes)
             for dataset_name, arrays in scan_val_dict.items():
                 vds.create_dataset(dataset_name, data=np.concatenate(arrays))
-            # constant metadata: each run's settings, and the dataset attributes of all runs
+            # constant metadata: each run's settings, channel configuration and dataset attributes
             copy_run_metadata(run_meta, vds)
-            for dataset_name, attr_lists in dset_attrs.items():
-                if dataset_name in vds:
-                    merge_attr_lists(attr_lists, vds[dataset_name])
             run_meta.close()
         print(f"Combined virtual dataset written: {combined_vds}")
         return 1
@@ -280,8 +277,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
                 if arr_name in f_out:
                     del f_out[arr_name]
                 f_out.create_dataset(arr_name, shape=data_array.shape, dtype=dtype, data=data_array)
+        records = dataset_attr_records(f_in)
         for arr_name in one_d_arrays:
-            merge_dataset_attrs([f_in[arr_name]], f_out[arr_name])
+            merge_attr_lists(source_attrs(f_in, arr_name, records), f_out[arr_name])
         copy_run_metadata(f_in, f_out)
         arrays = [arr for arr in arrays if arr not in one_d_arrays]
     
@@ -495,11 +493,14 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
 
     # The reduced datasets carry the attributes of the datasets they were made from
     with h5.File(virtual_file_path, 'r') as f_in, h5.File(scan_file_path, 'a') as f_out:
+        records = dataset_attr_records(f_in)
         for arr, arr_name in zip(arrays, array_names):
-            sources = [f_in[a] for a in arr] if isinstance(arr, (list, tuple)) else [f_in[arr]]
+            sources = []
+            for a in (arr if isinstance(arr, (list, tuple)) else [arr]):
+                sources += source_attrs(f_in, a, records)
             for suffix in ('_sum', '_mean', '_std'):
                 if arr_name + suffix in f_out:
-                    merge_dataset_attrs(sources, f_out[arr_name + suffix])
+                    merge_attr_lists(sources, f_out[arr_name + suffix])
     
     # remove the contents of the temporary directory
     for filename in os.listdir(tmp_dir):
@@ -750,6 +751,7 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
 
     # Move the step values from the virtual file to the model file
     with h5.File(virtual_file_path, 'r') as f_vds, h5.File(model_file_path, 'a') as f_model:
+        records = dataset_attr_records(f_vds)
         # Find all datasets in the top level of the virtual file starting with 'step_'
         for dset_name in list_h5_datasets(f_vds):
             if dset_name.startswith('/step_'):
@@ -757,14 +759,15 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
                 if dset_name in f_model:
                     del f_model[dset_name]
                 f_model.create_dataset(dset_name, data=data)
-                merge_dataset_attrs([f_vds[dset_name]], f_model[dset_name])
+                merge_attr_lists(source_attrs(f_vds, dset_name, records), f_model[dset_name])
         copy_run_metadata(f_vds, f_model)
 
     # The model datasets carry the attributes of the datasets they were computed from
     with h5.File(array_path, 'r') as f_src, h5.File(model_file_path, 'a') as f_model:
+        records = dataset_attr_records(f_src)
         for arr_name in arrays:
-            if arr_name in f_model and arr_name in f_src:
-                merge_dataset_attrs([f_src[arr_name]], f_model[arr_name])
+            if arr_name in f_model:
+                merge_attr_lists(source_attrs(f_src, arr_name, records), f_model[arr_name])
 
 def mask_data(runnr, dataDir, mask, memory_fraction=0.001):
     if isinstance(runnr, (list, tuple, np.ndarray)):

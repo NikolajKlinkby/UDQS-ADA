@@ -16,7 +16,8 @@ The raw files are not read event by event for this. The first and the last event
 are compared, which catches a setting that changes within a file or from one file to the next.
 Anything that differs is kept with the value of the first event that has it and named in the
 attribute `ada_varying` (run metadata) or `ada_varying_attrs` (a dataset), and a warning is
-printed.
+printed. Event attributes that change (an event counter, say) are per-event values rather than
+settings and are left out without a warning.
 """
 import os
 import warnings
@@ -28,6 +29,7 @@ RUN_METADATA = 'run_metadata'          # top-level group in the virtual, reduced
 EVENT_ATTRS = 'event_attrs'            # subgroup holding the constant event attributes
 VARYING = 'ada_varying'                # run group attribute: items that were not constant
 VARYING_ATTRS = 'ada_varying_attrs'    # dataset attribute: attributes that were not constant
+DATASET_ATTRS = 'dataset_attrs'        # run subgroup: a copy of the dataset attributes
 MAX_COPY_BYTES = 1 << 20               # subgroup datasets larger than this are not copied
 
 # Event attributes that ADA already turns into per-event datasets
@@ -158,16 +160,22 @@ class RunMetadata:
 
     # ------------------------------------------------------------------ dataset attributes
     def dataset_attrs(self):
-        """{'Group/dataset': ([(name, value, dtype)], [varying names])}"""
-        out = {}
+        """{'Group/dataset': [(name, value, dtype)]}, with ada_varying_attrs where needed."""
+        out, varying = {}, {}
         for (kind, path, name), (v, dt) in self.items.items():
             if kind != 'dset':
                 continue
-            attrs, varying = out.setdefault(path, ([], []))
-            attrs.append((name, v, dt))
+            out.setdefault(path, []).append((name, v, dt))
             if (kind, path, name) in self.varying:
-                varying.append(name)
+                varying.setdefault(path, []).append(name)
+        for path, names in varying.items():
+            out[path].append((VARYING_ATTRS, np.array(sorted(names), dtype=object), h5.string_dtype()))
         return out
+
+    def attr_lists(self, name):
+        """Attributes for the derived dataset `name`, in the form merge_attr_lists takes."""
+        items = self.dataset_attrs().get(name.strip('/'))
+        return [items] if items else []
 
     # ------------------------------------------------------------------ run group
     def write(self, parent, run_name):
@@ -178,10 +186,12 @@ class RunMetadata:
         groups = sorted({path for (kind, path, _) in self.items if kind == 'group'}, key=lambda p: p.count('/'))
         for path in groups:
             grp.require_group(path)
-        for (kind, path, name), val in self.items.items():
+        for key, val in self.items.items():
+            kind, path, name = key
             if kind == 'file':
                 write_attrs(grp, [(name, val[0], val[1])])
-            elif kind == 'event':
+            elif kind == 'event' and key not in self.varying:
+                # an event attribute that changes is a per-event value, not a setting
                 write_attrs(grp.require_group(EVENT_ATTRS), [(name, val[0], val[1])])
             elif kind == 'data':
                 if path in grp:
@@ -190,51 +200,77 @@ class RunMetadata:
         for (kind, path, name), val in self.items.items():
             if kind == 'gattr' and path in grp:
                 write_attrs(grp[path], [(name, val[0], val[1])])
-        varying = sorted(_describe(k) for k in self.varying if k[0] != 'dset')
+        # The dataset attributes are also kept here, so later steps can read them without
+        # opening the virtual datasets (which is slow for long runs)
+        records = grp.create_group(DATASET_ATTRS)
+        for path, items in self.dataset_attrs().items():
+            write_attrs(records.require_group(path), items)
+        varying = sorted(_describe(k) for k in self.varying if k[0] not in ('dset', 'event'))
         if varying:
             grp.attrs[VARYING] = np.array(varying, dtype=h5.string_dtype())
         return grp
 
 
-def collect_run_metadata(file_list):
-    """Read the constant metadata of a run from its raw files (first and last event of each)."""
+def collect_run_metadata(file_list, progress=None):
+    """Read the constant metadata of a run from its raw files (first and last event of each).
+    progress(i, n) is called after each file."""
     meta = RunMetadata()
     seen_per_event = []
-    for file in file_list:
+    for i, file in enumerate(file_list):
         with h5.File(file, 'r', swmr=True) as f:
             keys = _event_keys(f)
             for key in dict.fromkeys(keys[:1] + keys[-1:]):
                 snap = _snapshot(f, key)
                 meta.add(snap)
                 seen_per_event.append(set(snap))
+        if progress is not None:
+            progress(i + 1, len(file_list))
     # an item missing from any event looked at is not constant
     for seen in seen_per_event:
         for key in meta.items:
             if key not in seen:
                 meta.varying.add(key)
     for key in sorted(meta.varying, key=str):
-        warnings.warn('Not constant over the run, the first value is kept: ' + _describe(key), stacklevel=2)
+        if key[0] != 'event':            # changing event attributes are simply left out
+            warnings.warn('Not constant over the run, the first value is kept: ' + _describe(key), stacklevel=2)
     return meta
 
 
 # ====================================================================== writing derived files
-def apply_dataset_attrs(vds, meta):
-    """Put the raw dataset attributes on the virtual datasets of one run."""
-    for path, (attrs, varying) in meta.dataset_attrs().items():
-        if path in vds and isinstance(vds[path], h5.Dataset):
-            dset = vds[path]
-            write_attrs(dset, attrs)
-            if varying:
-                dset.attrs[VARYING_ATTRS] = np.array(sorted(varying), dtype=h5.string_dtype())
-            elif VARYING_ATTRS in dset.attrs:
-                del dset.attrs[VARYING_ATTRS]
-
-
 def write_run_metadata(vds, meta, runnr):
-    """Write one run's metadata into /run_metadata/Run-<runnr> and its dataset attributes onto
-    the virtual datasets."""
+    """Write one run's metadata into /run_metadata/Run-<runnr>."""
     meta.write(vds.require_group(RUN_METADATA), 'Run-' + runnr)
-    apply_dataset_attrs(vds, meta)
+
+
+def dataset_attr_records(f):
+    """{'Group/dataset': [attribute list per run]} from the run_metadata of a file, or None if the
+    file has no records (made before they were added)."""
+    if RUN_METADATA not in f:
+        return None
+    out, found = {}, False
+    for run in f[RUN_METADATA].values():
+        if DATASET_ATTRS not in run:
+            continue
+        found = True
+        def visit(name, obj):
+            if isinstance(obj, h5.Group) and len(obj.attrs):
+                out.setdefault(name, []).append(attr_items(obj))
+        run[DATASET_ATTRS].visititems(visit)
+    return out if found else None
+
+
+def source_attrs(f, path, records):
+    """Attribute lists of the dataset `path` of file f, for merge_attr_lists. Virtual datasets
+    are looked up in the records rather than opened."""
+    p = path.strip('/')
+    if records is not None:
+        if p in records:
+            return records[p]
+        if 'vds_metadata' in f and p in f['vds_metadata']:
+            return []                    # virtual dataset whose raw data had no attributes
+    if p in f and isinstance(f[p], h5.Dataset):
+        return [attr_items(f[p])]
+    return []
 
 
 def copy_run_metadata(src, dst):

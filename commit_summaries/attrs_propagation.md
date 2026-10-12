@@ -12,7 +12,7 @@ exactly as they were; the patch only adds.
 |---|---|---|---|
 | Attributes of `/Event_<n>/<Controller>/<dataset>` | on `<Controller>/<dataset>` | on `<dataset>_mean`, `_std`, `_sum` | on the model output |
 | Root attributes of the raw files | `/run_metadata/Run-<nr>` (attributes) | copied | copied |
-| Event attributes that are not scan values | `/run_metadata/Run-<nr>/event_attrs` | copied | copied |
+| Event attributes that are not scan values and do not change | `/run_metadata/Run-<nr>/event_attrs` | copied | copied |
 | Controller subgroups, e.g. `Caen_DT5730SB/config` | `/run_metadata/Run-<nr>/Caen_DT5730SB/config`, with attributes and datasets | copied | copied |
 
 Example: the channel configuration of run 70 is read back with
@@ -43,8 +43,28 @@ When a value differs:
   dataset,
 - a warning is printed: `Not constant over the run, the first value is kept: ...`.
 
-Combining runs whose dataset attributes differ is handled the same way. A change that starts and
+Combining runs whose dataset attributes differ is handled the same way.
+
+Event attributes that change from event to event (an event counter, for example) are per-event
+values, not settings. They are left out of `event_attrs` without a warning. A change that starts and
 ends inside one file without reaching its last event is not detected.
+
+## Speed and progress
+
+Opening a virtual dataset takes time proportional to the number of events it maps: about 0.1 s
+per dataset at 16,000 events, and each new file handle pays it again. The metadata code
+therefore never opens a virtual dataset to read or write its attributes:
+
+- Attributes are set on each virtual dataset at the moment it is created.
+- A copy of every dataset's attributes is stored in `run_metadata/Run-<nr>/dataset_attrs/`.
+  Combining runs, `compute_scan_avg` and `compute_model` read the attributes from there.
+
+On a 16,000-event run the patch adds no measurable time to `create_virtual_file` or
+`compute_scan_avg`. In the first version of this patch they took 2.5 s and 1.3 s longer, and
+that overhead grows with the number of events and datasets.
+
+`create_virtual_file` now shows progress bars for reading the run settings and for writing the
+datasets. Writing the datasets was previously a silent stretch after the event progress bar.
 
 ## Compatibility
 
@@ -53,7 +73,8 @@ ends inside one file without reaching its last event is not detected.
 - **`arrays=['/']` ignores `run_metadata`,** because `list_h5_datasets` skips it the same way it
   skips `vds_metadata`. Your own scripts that walk every dataset of a processed file
   (`visititems`) will now also see `run_metadata/...`; skip it there if that matters.
-- **Virtual files made before this patch** have no metadata. Rebuild them with
+- **Virtual files made before this patch, or with its first version,** have no metadata or no
+  `dataset_attrs` records. Rebuild them with
   `overwrite=True`, or with `rerun_ada.py --replace virtual`, to get it. Reduced and model files
   copy whatever the virtual file has.
 - **Builds on the previous two patches.** Apply in this order: `udqs_ada_performance.patch`,

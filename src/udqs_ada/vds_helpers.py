@@ -5,7 +5,7 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import get_context
 
-from .meta_helpers import RUN_METADATA, collect_run_metadata, write_run_metadata
+from .meta_helpers import RUN_METADATA, collect_run_metadata, merge_attr_lists, write_run_metadata
 
 def progress_bar(iteration, total, prefix='', length=50, every=100):
     if iteration % every == 0 or iteration == total:
@@ -83,6 +83,10 @@ def list_h5_datasets(h5_file, path="/"):
 
     h5_file[path].visit(visitor)
     return datasets
+
+def _read_metadata(fileList):
+    """Run settings, channel configuration and dataset attributes (see meta_helpers.py)."""
+    return collect_run_metadata(fileList, progress=lambda i, n: progress_bar(i, n, prefix='Reading run settings', every=1))
 
 def process_event_group(f, file, key, common_fields, vsource_lists, abs_file=None):
     # Every HDF5 object is opened once and kept in a local variable. Looking a group or dataset
@@ -297,12 +301,14 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                             if eventnr < first_event:
                                 first_event = eventnr
                 first_event -= 1
+                meta = _read_metadata(fileList)
                 vsource_lists = {}
                 common_fields = ['scan_step', 'scan_cycle', 'filenr', 'eventnr', 'proc_time', 'rep_rate', 'timestamp', 'position']
                 process_files(files_to_process, common_fields, last_event-first_event, vsource_lists, n_workers=n_workers)
                 scan_val_dict = {}
                 with h5.File(vds_file, 'a') as vds:
-                    for dataset_name, vsource_list in vsource_lists.items():
+                    for n_done, (dataset_name, vsource_list) in enumerate(vsource_lists.items(), 1):
+                        progress_bar(n_done, len(vsource_lists), prefix='Writing datasets', every=1)
                         if isinstance(vsource_list[0], np.ndarray):
                             vds_data = np.concatenate(vsource_list)
                             if dataset_name in vds:
@@ -313,7 +319,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                                 del vds[dataset_name]
                             if 'scan_step' in dataset_name or 'set_val' in dataset_name:
                                 scan_val_dict[dataset_name] = vds_data
-                            vds.create_dataset(dataset_name, data=vds_data)
+                            merge_attr_lists(meta.attr_lists(dataset_name), vds.create_dataset(dataset_name, data=vds_data))
                         else:
                             if dataset_name in vds:
                                 ds_grp = vds["vds_metadata"][dataset_name]
@@ -331,7 +337,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                             layout = h5.VirtualLayout(shape=layout_shape, dtype=vsource_list[0].dtype)
                             for idx, vsource in enumerate(vsource_list):
                                 layout[idx] = vsource
-                            vds.create_virtual_dataset(dataset_name, layout)
+                            merge_attr_lists(meta.attr_lists(dataset_name), vds.create_virtual_dataset(dataset_name, layout))
                             meta_grp = vds.require_group("vds_metadata")
                             filenames = np.array([vs.path.encode('utf-8') for vs in vsource_list])
                             dset_names = np.array([vs.name.encode('utf-8') for vs in vsource_list])
@@ -355,7 +361,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                                     del vds['step_'+key]
                                 vds.create_dataset('step_'+key, data=scan_val_dict[key][idx])
                     # constant metadata, read again from all files of the run
-                    write_run_metadata(vds, collect_run_metadata(fileList), runnr)
+                    write_run_metadata(vds, meta, runnr)
                 print(f"Missing files loaded into the virtual dataset: {vds_file}")
                 return 1
         else:
@@ -363,12 +369,14 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
             os.remove(vds_file)
             print(f"Removed existing virtual dataset: {vds_file}")
     print(f"Creating new virtual dataset at: {vds_file}")
+    meta = _read_metadata(fileList)
     with h5.File(vds_file, 'w') as vds:
         vsource_lists = {}
         common_fields = ['scan_step', 'scan_cycle', 'filenr', 'eventnr', 'proc_time', 'rep_rate', 'timestamp', 'position']
         process_files(fileList, common_fields, last_event-first_event, vsource_lists, n_workers=n_workers)
         scan_val_dict = {}
-        for dataset_name, vsource_list in vsource_lists.items():
+        for n_done, (dataset_name, vsource_list) in enumerate(vsource_lists.items(), 1):
+            progress_bar(n_done, len(vsource_lists), prefix='Writing datasets', every=1)
             if isinstance(vsource_list[0], np.ndarray):
                 vds_data = np.concatenate(vsource_list)
                 if dataset_name in vds:
@@ -379,7 +387,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                     del vds[dataset_name]
                 if 'scan_step' in dataset_name or 'set_val' in dataset_name:
                     scan_val_dict[dataset_name] = vds_data
-                vds.create_dataset(dataset_name, data=vds_data)
+                merge_attr_lists(meta.attr_lists(dataset_name), vds.create_dataset(dataset_name, data=vds_data))
             else:
                 if dataset_name in vds:
                     ds_grp = vds["vds_metadata"][dataset_name]
@@ -397,7 +405,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                 layout = h5.VirtualLayout(shape=layout_shape, dtype=vsource_list[0].dtype)
                 for idx, vsource in enumerate(vsource_list):
                     layout[idx] = vsource
-                vds.create_virtual_dataset(dataset_name, layout)
+                merge_attr_lists(meta.attr_lists(dataset_name), vds.create_virtual_dataset(dataset_name, layout))
                 meta_grp = vds.require_group("vds_metadata")
                 filenames = np.array([vs.path.encode('utf-8') for vs in vsource_list])
                 dset_names = np.array([vs.name.encode('utf-8') for vs in vsource_list])
@@ -422,5 +430,5 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                     vds.create_dataset('step_'+key, data=scan_val_dict[key][idx])
 
         # constant metadata: settings, channel configuration, dataset attributes
-        write_run_metadata(vds, collect_run_metadata(fileList), runnr)
+        write_run_metadata(vds, meta, runnr)
     return 1
