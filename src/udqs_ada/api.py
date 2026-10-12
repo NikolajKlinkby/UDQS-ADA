@@ -26,6 +26,7 @@ from .scan_helpers import (
     first_diff_index_simple,
 )
 from .model_helpers import process_model_chunk
+from .limits import ensure_open_file_limit
 from .meta_helpers import attr_items, copy_run_metadata, merge_attr_lists, merge_dataset_attrs
 
 
@@ -212,6 +213,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         virtual_file_path = os.path.join(dataDir, 'Run-' + runnr + '_VirtualData.h5')
         scan_file_path = os.path.join(dataDir, f'Run-{runnr}_ReducedScan.h5')
         tmp_dir = os.path.join(dataDir, f"tmp_chunks_{runnr}")
+
+    # Every worker keeps all raw files of the run open while it reads (see limits.py)
+    ensure_open_file_limit(virtual_file_path)
     
     # Step 1: Expand input array/group paths to concrete dataset paths.
     if not isinstance(arrays,(tuple,list,np.ndarray)):
@@ -569,6 +573,8 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         arrays = [arrays]
     
     array_path = virtual_file_path if not use_scan_avg else reduced_scan_path
+    # Every worker keeps all raw files of the run open while it reads (see limits.py)
+    ensure_open_file_limit(array_path)
     with h5.File(array_path, "r") as f:
         expanded_arrays = []
         for arr in arrays:
