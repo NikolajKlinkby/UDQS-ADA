@@ -28,6 +28,7 @@ from .scan_helpers import (
 )
 from .model_helpers import process_model_chunk
 from .limits import ensure_open_file_limit
+from .mask_helpers import binning_changed, write_binning
 from .meta_helpers import copy_run_metadata, dataset_attr_records, merge_attr_lists, source_attrs
 
 
@@ -143,7 +144,7 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         return _create_virtual_file(runnr,dataDir, fileprefix=fileprefix, overwrite=None, n_workers=n_workers)
 
 def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, memory_fraction=0.001, sum_mode=True, n_workers=4, 
-                     scan_step_array=None, n_scan_bins=None, reference_arrays=None):
+                     scan_step_array=None, n_scan_bins=None, reference_arrays=None, mask_before_binning=False):
     """
     Compute scan-averaged datasets from a virtual dataset file and store the
     reduced scan results in a `Run-<runnr>_ReducedScan.h5` file.
@@ -183,6 +184,15 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         Number of bins to use when computing scan steps from `scan_step_array`.
     - reference_arrays: [str,str] or sequence of [str,str] or None, optional
         If provided, use these array pairs to compute per-scan-step reference
+    - mask_before_binning: bool, optional
+        Only with `scan_step_array` and `use_mask`. If True, the events removed by
+        `use_mask` are left out before the bins are made, so the bin edges span
+        the kept events only. If False (default) the edges span all events and
+        the mask is applied afterwards, as before.
+        The bin centres and edges are written to the reduced file as
+        `step_<array>_bin_center` and `step_<array>_bin_edges`. In sum mode the
+        averages are recomputed from all events whenever the bins differ from
+        the ones the reduced file was made with.
 
     Returns:
     - None
@@ -242,7 +252,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     # dataset. If `scan_step_array` is provided it will be used to build
     # the scan steps by histogram-binning that 1D array (one bin == one
     # scan step). Optionally provide `n_scan_bins` to override bin count.
-    groups = get_scan_step_groups(runnr, dataDir, scan_step_array=scan_step_array, n_scan_bins=n_scan_bins)
+    mask_first = bool(mask_before_binning) and scan_step_array is not None and use_mask is not None
+    groups = get_scan_step_groups(runnr, dataDir, scan_step_array=scan_step_array, n_scan_bins=n_scan_bins,
+                                  use_mask=use_mask if mask_first else None)
     
     # Check validity of computed mask
     if isinstance(use_mask, np.ndarray):
@@ -259,6 +271,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         one_d_arrays = []
         for arr_name in arrays:
             data = f_in[arr_name]
+            if arr_name.endswith(('_bin_center', '_bin_edges')) and arr_name.lstrip('/').startswith('step_'):
+                one_d_arrays.append(arr_name)        # written below with the bins of this call
+                continue
             if data.ndim == 1:
                 one_d_arrays.append(arr_name)
                 print(f'Processing array: {arr_name}')
@@ -321,6 +336,17 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             array_names.append(arr[0] + '-' + arr[1][first_diff_index_simple(arr[0], arr[1]):])
         else:
             array_names.append(arr)
+
+    # The bins of this call; in sum mode, start again if they differ from the stored ones
+    with h5.File(scan_file_path, 'a') as f_out:
+        existing = [arr_name.lstrip('/') + suffix for arr_name in array_names for suffix in ('_sum', '_count')
+                    if arr_name.lstrip('/') + suffix in f_out]
+        if sum_mode and existing and binning_changed(f_out, scan_step_array, groups.bin_edges, mask_first):
+            print('The scan-step bins differ from those of the existing reduced file: '
+                  'recomputing the sums from all events')
+            for key in existing:
+                del f_out[key]
+        write_binning(f_out, scan_step_array, groups.bin_edges, mask_first)
 
     # Step 3: Compute the scan-step mask (can be combined with `use_mask`).
     remaining_events = []

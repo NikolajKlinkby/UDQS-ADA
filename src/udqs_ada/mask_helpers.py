@@ -40,6 +40,7 @@ class ScanGroups:
         self.order = np.asarray(order, dtype=np.int64)
         self.starts = np.asarray(starts, dtype=np.int64)
         self.n_events = int(n_events)
+        self.bin_edges = None            # bin edges when the steps are bins of scan_step_array
 
     @property
     def n_steps(self):
@@ -69,7 +70,9 @@ class ScanGroups:
             raise ValueError(f"use_mask has shape {use_mask.shape}; expected ({self.n_events},) or ({self.n_steps}, {self.n_events})")
         kept_per_step = np.bincount(step_of[keep], minlength=self.n_steps)
         starts = np.concatenate(([0], np.cumsum(kept_per_step)))
-        return ScanGroups(self.order[keep], starts, self.n_events)
+        out = ScanGroups(self.order[keep], starts, self.n_events)
+        out.bin_edges = self.bin_edges
+        return out
 
     def to_mask(self):
         """The old boolean table (n_steps, n_events). Only for code that still wants it."""
@@ -98,12 +101,19 @@ def _virtual_path(runnr, dataDir):
     return os.path.join(dataDir, 'Run-' + runnr + '_VirtualData.h5')
 
 
-def get_scan_step_groups(runnr, dataDir, scan_step_array=None, n_scan_bins=None):
+def get_scan_step_groups(runnr, dataDir, scan_step_array=None, n_scan_bins=None, use_mask=None):
     """Events of every scan step, as a ScanGroups object.
 
     Without `scan_step_array` the steps are the distinct values of the `scan_step` dataset
     (values below 0 mark events outside the scan and are left out).  With `scan_step_array`
     the events are histogram-binned on that 1D dataset, one bin per step.
+
+    use_mask (only with `scan_step_array`): a boolean array, one entry per event. The bin edges
+    are then computed from the events it keeps only, and the events it removes are in no bin.
+    Without it the edges span all events.
+
+    The bin centres are stored in the virtual file as `step_<array>_bin_center` (and, as
+    before, `step_<array>_bin_val`), the edges as `step_<array>_bin_edges`.
 
     Nothing large is stored: the grouping is one sort of a 1D array and is recomputed on
     every call, so it can never be out of date with the events in the file.
@@ -134,6 +144,15 @@ def get_scan_step_groups(runnr, dataDir, scan_step_array=None, n_scan_bins=None)
             raise ValueError(f"scan_step_array '{scan_step_array}' length {arr_dset.shape[0]} does not match 'eventnr' length {f['eventnr'].shape[0]}")
 
         arr = arr_dset[()]
+        keep = None
+        if use_mask is not None:
+            keep = np.asarray(use_mask)
+            if keep.ndim != 1 or keep.shape[0] != arr.shape[0]:
+                raise ValueError(f"To bin after masking, use_mask must have one entry per event "
+                                 f"({arr.shape[0]}); got shape {keep.shape}")
+            keep = keep.astype(bool)
+            if not keep.any():
+                raise ValueError("use_mask removes every event; nothing left to bin")
 
         # Determine number of bins
         if n_scan_bins is None:
@@ -157,14 +176,18 @@ def get_scan_step_groups(runnr, dataDir, scan_step_array=None, n_scan_bins=None)
         else:
             n_bins = int(n_scan_bins)
 
-        # Compute bin edges and assign each event to a bin index
-        edges = np.histogram_bin_edges(arr, bins=n_bins)
+        # Compute bin edges (from the kept events only, if a mask was given) and assign each
+        # event to a bin index
+        edges = np.histogram_bin_edges(arr if keep is None else arr[keep], bins=n_bins)
         # searchsorted yields indices in [0, len(edges)], subtract 1
         bin_idx = np.searchsorted(edges, arr, side='right') - 1
         # clip into range [0, n_bins-1]
         bin_idx = np.clip(bin_idx, 0, n_bins - 1)
+        if keep is not None:
+            bin_idx[~keep] = -1                  # removed events belong to no bin
 
         groups = group_events(bin_idx, n_bins)
+        groups.bin_edges = edges
         f.attrs['scan_step_rows'] = groups.n_steps
 
         # Save/overwrite the scan_step bin edges as well for reference
@@ -178,6 +201,12 @@ def get_scan_step_groups(runnr, dataDir, scan_step_array=None, n_scan_bins=None)
             except Exception:
                 pass
         f.create_dataset('step_' + scan_step_array + '_bin_val', shape=edges.shape, dtype=edges.dtype, data=edges)
+        # the same centres under a name that says what they are, and the edges
+        for suffix, values in (('_bin_center', edges), ('_bin_edges', groups.bin_edges)):
+            name = 'step_' + scan_step_array + suffix
+            if name in f:
+                del f[name]
+            f.create_dataset(name, data=values)
 
     return groups
 
@@ -190,3 +219,37 @@ def get_scan_step_mask(runnr, dataDir, memory_fraction=0.001, scan_step_array=No
     written into the virtual file, and `memory_fraction` is not used any more.
     """
     return get_scan_step_groups(runnr, dataDir, scan_step_array=scan_step_array, n_scan_bins=n_scan_bins).to_mask()
+
+
+# ====================================================================== bins in the reduced file
+def _safe(scan_step_array):
+    return scan_step_array.replace('/', '_')
+
+
+def binning_changed(f_out, scan_step_array, edges, mask_first):
+    """True if the reduced file f_out was made with other scan-step bins than these. A file
+    without a record counts as unbinned (files made before the record was kept)."""
+    stored = f_out.attrs.get('ada_binning_array')
+    if stored is None:
+        return edges is not None
+    stored = stored.decode() if isinstance(stored, bytes) else str(stored)
+    if edges is None:
+        return stored != ''
+    if stored != scan_step_array or bool(f_out.attrs.get('ada_binning_mask_first', False)) != bool(mask_first):
+        return True
+    name = 'step_' + _safe(scan_step_array) + '_bin_edges'
+    return name not in f_out or not np.array_equal(f_out[name][()], edges)
+
+
+def write_binning(f_out, scan_step_array, edges, mask_first):
+    """Record the scan-step bins in the reduced file: centres, edges and how they were made."""
+    f_out.attrs['ada_binning_array'] = '' if edges is None else scan_step_array
+    f_out.attrs['ada_binning_mask_first'] = bool(mask_first)
+    if edges is None:
+        return
+    centres = (edges[:-1] + edges[1:]) / 2.0
+    for suffix, values in (('_bin_center', centres), ('_bin_edges', edges)):
+        name = 'step_' + _safe(scan_step_array) + suffix
+        if name in f_out:
+            del f_out[name]
+        f_out.create_dataset(name, data=values)
