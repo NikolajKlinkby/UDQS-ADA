@@ -269,10 +269,11 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     # Copy/appended 1D datasets directly
     with h5.File(virtual_file_path, "r") as f_in, h5.File(scan_file_path, "a") as f_out:
         one_d_arrays = []
+        binning_records = []
         for arr_name in arrays:
             data = f_in[arr_name]
             if arr_name.endswith(('_bin_center', '_bin_edges')) and arr_name.lstrip('/').startswith('step_'):
-                one_d_arrays.append(arr_name)        # written below with the bins of this call
+                binning_records.append(arr_name)     # written later with the bins of this call
                 continue
             if data.ndim == 1:
                 one_d_arrays.append(arr_name)
@@ -296,7 +297,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         for arr_name in one_d_arrays:
             merge_attr_lists(source_attrs(f_in, arr_name, records), f_out[arr_name])
         copy_run_metadata(f_in, f_out)
-        arrays = [arr for arr in arrays if arr not in one_d_arrays]
+        arrays = [arr for arr in arrays if arr not in one_d_arrays and arr not in binning_records]
     
     # 1D datasets are handled above (copied/appended) — remove them from
     # the list of arrays requiring spatial aggregation.

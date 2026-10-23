@@ -90,6 +90,15 @@ All existing datasets and attributes were identical. The only additions are the 
 not NaN, in the previous code too. In sum mode its `_count` is 0, so it can be recognised there.
 Changing it to NaN would change the output of existing scripts, so this patch leaves it alone.
 
+## Fix after the first version
+
+The first version crashed with `KeyError: ... 'step_<array>_bin_center' doesn't exist` when a
+binned call was made on a virtual file that already held the bin datasets from an earlier binned
+call, which is the normal case when a script is rerun. The bin datasets of the virtual file were
+put on the list of 1D arrays to copy, and the attribute step then looked for them in the reduced
+file before they were written. Fixed in the commit after this one; a repeated binned call is now
+part of the tests.
+
 ## Files
 
 - `src/udqs_ada/mask_helpers.py`: `get_scan_step_groups` takes `use_mask`, writes the bin
