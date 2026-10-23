@@ -30,7 +30,7 @@ from .scan_helpers import (
 )
 from .model_helpers import process_model_chunk, angle_grid_values, coefficient_keys
 from .limits import ensure_open_file_limit
-from .mask_helpers import binning_changed, write_binning
+from .mask_helpers import binning_changed, write_binning, group_events
 from .meta_helpers import RUN_METADATA
 
 # Version of the layout of the reduced and model files written by this code, stored as the file
@@ -168,7 +168,8 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
 
 def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, memory_fraction=0.001, sum_mode=True, n_workers=4, 
                      scan_step_array=None, n_scan_bins=None, reference_arrays=None, mask_before_binning=False,
-                     difference_arrays=None, keep_pair_members=False):
+                     difference_arrays=None, keep_pair_members=False, single_step=False,
+                     reduced_name='ReducedScan'):
     """
     Compute scan-averaged datasets from a virtual dataset file and store the
     reduced scan results in a `Run-<runnr>_ReducedScan.h5` file.
@@ -218,6 +219,15 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         pairs are also averaged on their own in the same pass (e.g.
         'CH3 S1_mean' next to 'CH3 !S1-S1_mean'). Default False: as before,
         paired arrays are only stored as the pair.
+    - single_step: bool, optional
+        If True, all events (those kept by `use_mask`) form one row, whatever
+        their scan step: the average pattern of a whole run, or of a static run
+        without scan steps. Not together with `scan_step_array`. The per-step
+        'step_*' datasets are not copied, since they do not describe the row.
+    - reduced_name: str, optional
+        Output file name part: `Run-<runnr>_<reduced_name>.h5` (default
+        'ReducedScan'), e.g. 'StaticScan' for a single_step average kept apart
+        from the per-step results.
     - mask_before_binning: bool, optional
         Only with `scan_step_array` and `use_mask`. If True, the events removed by
         `use_mask` are left out before the bins are made, so the bin edges span
@@ -250,12 +260,12 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         runnr.sort()
         run_str = "-".join(runnr)
         virtual_file_path = os.path.join(dataDir, f"Run-{run_str}_VirtualData.h5")
-        scan_file_path = os.path.join(dataDir, f'Run-{run_str}_ReducedScan.h5')
+        scan_file_path = os.path.join(dataDir, f'Run-{run_str}_{reduced_name}.h5')
         tmp_dir = os.path.join(dataDir, f"tmp_chunks_{run_str}")
     # Single run case
     else:
         virtual_file_path = os.path.join(dataDir, 'Run-' + runnr + '_VirtualData.h5')
-        scan_file_path = os.path.join(dataDir, f'Run-{runnr}_ReducedScan.h5')
+        scan_file_path = os.path.join(dataDir, f'Run-{runnr}_{reduced_name}.h5')
         tmp_dir = os.path.join(dataDir, f"tmp_chunks_{runnr}")
 
     # Every worker keeps all raw files of the run open while it reads (see limits.py)
@@ -293,8 +303,14 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     # the scan steps by histogram-binning that 1D array (one bin == one
     # scan step). Optionally provide `n_scan_bins` to override bin count.
     mask_first = bool(mask_before_binning) and scan_step_array is not None and use_mask is not None
-    groups = get_scan_step_groups(runnr, dataDir, scan_step_array=scan_step_array, n_scan_bins=n_scan_bins,
-                                  use_mask=use_mask if mask_first else None)
+    if single_step:
+        if scan_step_array is not None:
+            raise ValueError("single_step and scan_step_array cannot be combined")
+        with h5.File(virtual_file_path, 'r') as f:
+            groups = group_events(np.zeros(f['eventnr'].shape[0], dtype=np.int64), 1)   # one row
+    else:
+        groups = get_scan_step_groups(runnr, dataDir, scan_step_array=scan_step_array, n_scan_bins=n_scan_bins,
+                                      use_mask=use_mask if mask_first else None)
     
     # Check validity of computed mask
     if isinstance(use_mask, np.ndarray):
@@ -302,6 +318,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             raise ValueError("Mask has no truth values")
         groups = groups.filtered(use_mask)
     n_steps, n_events = groups.n_steps, groups.n_events
+    if n_steps == 0 or groups.counts.sum() == 0:
+        raise ValueError("No events to average: the run has no scan steps (use single_step=True for a "
+                         "run without them) or the mask removes every event")
     # `mask` is a boolean array (per-scan-step) used to include/exclude
     # events during aggregation. If `use_mask` is provided it is applied
     # elementwise (logical AND) with the computed mask.
@@ -314,6 +333,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             data = f_in[arr_name]
             if arr_name.endswith(('_bin_center', '_bin_edges')) and arr_name.lstrip('/').startswith('step_'):
                 binning_records.append(arr_name)     # written later with the bins of this call
+                continue
+            if single_step and arr_name.lstrip('/').startswith('step_'):
+                binning_records.append(arr_name)     # per-step values: they do not describe the row
                 continue
             if data.ndim == 1:
                 one_d_arrays.append(arr_name)
@@ -433,6 +455,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     if n_workers > safe_n_workers:
         print(f'Can not allocate {n_workers} workers. Using maximum workers {safe_n_workers}')
         n_workers = safe_n_workers
+    n_workers = max(1, min(n_workers, n_steps))          # never more tasks than rows
     indices_chunks = np.array_split(np.arange(n_steps), n_workers)
     # Each task only gets the event numbers of its own steps
     events_chunks = [[groups.events(i) for i in chunk] for chunk in indices_chunks]
@@ -561,6 +584,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
                     for k, v in provenance.items():
                         dset.attrs[k] = v
         f_out.attrs['ada_schema'] = ADA_SCHEMA
+        f_out.attrs['single_step'] = bool(single_step)
     
     # remove the contents of the temporary directory
     for filename in os.listdir(tmp_dir):
@@ -572,7 +596,8 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
 
 def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection', 
                 harmonics=(0,4,8), reg=1e-8, robust=False, 
-                use_scan_avg=False, angle_index = 1, angle_grid='legacy', bin_offset=0.5):
+                use_scan_avg=False, angle_index = 1, angle_grid='legacy', bin_offset=0.5,
+                reduced_name='ReducedScan', model_name='ModelData'):
     """
     Compute model parameters from angular-resolved datasets using parallel
     processing and write results to `Run-<runnr>_ModelData.h5`.
@@ -615,6 +640,10 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
     - bin_offset: float, optional
         Position of the angle inside a bin, in bins, for 'periodic' (default
         0.5: bin centres of the filesorter's [b, b+1) bins).
+    - reduced_name, model_name: str, optional
+        File name parts: reads `Run-<runnr>_<reduced_name>.h5` (with
+        use_scan_avg) and writes `Run-<runnr>_<model_name>.h5` (defaults
+        'ReducedScan' and 'ModelData'), e.g. 'StaticScan' and 'StaticModel'.
 
     Returns:
     - None
@@ -639,8 +668,8 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
 
     # Define file paths
     virtual_file_path = os.path.join(dataDir,run_prefix + '_VirtualData.h5')
-    model_file_path = os.path.join(dataDir,run_prefix+"_ModelData.h5")
-    reduced_scan_path = os.path.join(dataDir,run_prefix+"_ReducedScan.h5")
+    model_file_path = os.path.join(dataDir, run_prefix + '_' + model_name + '.h5')
+    reduced_scan_path = os.path.join(dataDir, run_prefix + '_' + reduced_name + '.h5')
 
     # Step 1: Expand input array/group paths to concrete dataset paths.
     if not isinstance(arrays,(tuple,list,np.ndarray)):
@@ -725,6 +754,7 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
     os.makedirs(tmp_dir, exist_ok=True)
 
     # Prepare and launch worker processes
+    n_workers = max(1, min(n_workers, shape[0]))          # never more tasks than rows
     indices_chunks = np.array_split(np.arange(shape[0]), n_workers)
     set_start_method("spawn", force=True)
 
@@ -824,12 +854,17 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
             os.rmdir(tmp_dir)
     gc.collect()
 
-    # Move the step values from the virtual file to the model file
+    # Move the step values from the virtual file to the model file (not for a single-step average,
+    # whose one row is not a scan step)
+    single_row = False
+    if use_scan_avg:
+        with h5.File(reduced_scan_path, 'r') as f_red:
+            single_row = bool(f_red.attrs.get('single_step', False))
     with h5.File(virtual_file_path, 'r') as f_vds, h5.File(model_file_path, 'a') as f_model:
         records = dataset_attr_records(f_vds)
         # Find all datasets in the top level of the virtual file starting with 'step_'
         for dset_name in list_h5_datasets(f_vds):
-            if dset_name.startswith('/step_'):
+            if dset_name.startswith('/step_') and not single_row:
                 data = f_vds[dset_name][:]
                 if dset_name in f_model:
                     del f_model[dset_name]

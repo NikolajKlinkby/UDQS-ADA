@@ -153,8 +153,10 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
                     # valid sample. Window is median +/- std * n_std. Increase n_std in
                     # small increments (0.1) until all elements have at least one
                     # valid sample or until a reasonable cap is reached.
+                    # (The window is always computed at least once: n_std_filter above the cap
+                    # used to leave it undefined.)
                     max_n_std = 10.0
-                    while n_std <= max_n_std:
+                    while True:
                         delta = std_step * n_std
                         lower = median_step - delta
                         upper = median_step + delta
@@ -163,6 +165,8 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
                         if np.all(valid_counts > 0):
                             break
                         n_std += 0.1
+                        if n_std > max_n_std:
+                            break
                     # mask out outliers and compute sums/stats on the retained samples
                     filtered_block = np.where(mask_ok, block, np.nan)
                     sums = np.nansum(filtered_block, axis=0, dtype=float)
