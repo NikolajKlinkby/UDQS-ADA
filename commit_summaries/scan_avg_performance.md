@@ -120,7 +120,9 @@ batched reads against per-step reads for several block sizes.
 - Memory now scales mainly with the number of events, because every process loads the virtual
   file's list of sources. This patch does not address that.
 - Passing a group name such as `arrays=['Caen_DT5730SB']` to `compute_scan_avg` raises
-  "Invalid array/group path" before and after this patch. Dataset paths and `'/'` work.
+  "Invalid array/group path" before and after this patch, and so does a dataset path: the check
+  tested `isinstance(type(...), h5.Group)`, which is never true, so only `arrays=['/']` worked.
+  Fixed later with the ADA schema 1 changes (see ada_schema1.md).
 - The merge of the temporary chunk files and `compute_model` are untouched.
 
 ## Files

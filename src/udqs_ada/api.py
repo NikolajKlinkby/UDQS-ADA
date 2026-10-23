@@ -25,10 +25,33 @@ from .scan_helpers import (
     find_dataset_containing,
     iterate_datasets,
     first_diff_index_simple,
+    pair_name,
+    pair_operation,
 )
 from .model_helpers import process_model_chunk
 from .limits import ensure_open_file_limit
 from .mask_helpers import binning_changed, write_binning
+from .meta_helpers import RUN_METADATA
+
+# Version of the layout of the reduced and model files written by this code, stored as the file
+# attribute 'ada_schema'. 1: per-element counts '_n', '_diff' pairs, model metadata and errors.
+ADA_SCHEMA = 1
+
+
+def match_pairs(arrays, pairs):
+    """[a, b] pairs of arrays that differ only by the two strings of a pair, e.g. 'X !S1' and
+    'X S1' for ['!S1', 'S1'] (the matching reference_arrays always used)."""
+    if pairs is None:
+        return []
+    if not isinstance(pairs[0], (list, tuple)):
+        pairs = [pairs]
+    found = []
+    for nom, denom in pairs:
+        for a in [arr for arr in arrays if nom in arr]:
+            for b in [arr for arr in arrays if denom in arr]:
+                if a.replace(nom, '') == b.replace(denom, '') and [a, b] not in found:
+                    found.append([a, b])
+    return found
 from .meta_helpers import copy_run_metadata, dataset_attr_records, merge_attr_lists, source_attrs
 
 
@@ -144,7 +167,8 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         return _create_virtual_file(runnr,dataDir, fileprefix=fileprefix, overwrite=None, n_workers=n_workers)
 
 def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, memory_fraction=0.001, sum_mode=True, n_workers=4, 
-                     scan_step_array=None, n_scan_bins=None, reference_arrays=None, mask_before_binning=False):
+                     scan_step_array=None, n_scan_bins=None, reference_arrays=None, mask_before_binning=False,
+                     difference_arrays=None, keep_pair_members=False):
     """
     Compute scan-averaged datasets from a virtual dataset file and store the
     reduced scan results in a `Run-<runnr>_ReducedScan.h5` file.
@@ -184,6 +208,16 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         Number of bins to use when computing scan steps from `scan_step_array`.
     - reference_arrays: [str,str] or sequence of [str,str] or None, optional
         If provided, use these array pairs to compute per-scan-step reference
+    - difference_arrays: [str,str] or sequence of [str,str] or None, optional
+        Pairs of arrays matched like `reference_arrays`, e.g. ['!S1', 'S1'].
+        For each pair the per-event difference (first - second) is averaged
+        and stored as '<name>_diff', e.g. 'Caen_DT5730SB/CH3 !S1-S1_diff_mean'.
+        Can be combined with `reference_arrays` on the same arrays.
+    - keep_pair_members: bool, optional
+        If True, the arrays used in `reference_arrays` / `difference_arrays`
+        pairs are also averaged on their own in the same pass (e.g.
+        'CH3 S1_mean' next to 'CH3 !S1-S1_mean'). Default False: as before,
+        paired arrays are only stored as the pair.
     - mask_before_binning: bool, optional
         Only with `scan_step_array` and `use_mask`. If True, the events removed by
         `use_mask` are left out before the bins are made, so the bin edges span
@@ -197,6 +231,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     Returns:
     - None
         Results are written into `Run-<runnr>_ReducedScan.h5` inside `dataDir`.
+        In mean mode every '<name>_mean' comes with '<name>_std' (scatter of the
+        events kept by the outlier filter) and '<name>_n' (number of events kept,
+        per element), so '<name>_std / sqrt(<name>_n)' is the standard error.
     """
     # High-level steps:
     # 1. Expand input array/group paths to concrete dataset paths.
@@ -233,13 +270,16 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             # Determine whether the given path is a Group or Dataset
             # inside the virtual file so we can expand groups into
             # a list of datasets to process.
-            obj_type = type(f.get(arr, getclass=True))
-            if arr in f and isinstance(obj_type, h5.Group) and 'vds_metadata' not in arr:
-                expanded_arrays.extend(list_h5_datasets(f, arr))
-            elif arr == "/" or arr == "":
+            # (this used to test isinstance(type(...), ...), which is never true, so only '/'
+            # worked)
+            obj_type = f.get(arr, getclass=True) if arr not in ('/', '') else None
+            internal = 'vds_metadata' in arr or arr.lstrip('/').startswith(RUN_METADATA)
+            if arr == "/" or arr == "":
                 expanded_arrays.extend(list_h5_datasets(f, "/"))
-            elif arr in f and isinstance(obj_type, h5.Dataset) and 'vds_metadata' not in arr:
-                expanded_arrays.append(arr)
+            elif obj_type is not None and issubclass(obj_type, h5.Group) and not internal:
+                expanded_arrays.extend(list_h5_datasets(f, arr))
+            elif obj_type is not None and issubclass(obj_type, h5.Dataset) and not internal:
+                expanded_arrays.append('/' + arr.lstrip('/'))
             else:
                 raise ValueError(f"Invalid array/group path: {arr}")
     gc.collect()
@@ -305,38 +345,16 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         print("All datasets were 1D — processing complete.")
         return
     
-    array_pairs = []
-    if reference_arrays is not None:
-        if not isinstance(reference_arrays[0], (list, tuple)):
-            reference_arrays = [reference_arrays]
-        
-        for ref_pair in reference_arrays:
-            # If two arrays in arrays contain the reference pair 
-            # and are identical when the reference pair is removed from the string
-            ref_nom, ref_denom = ref_pair
-            arr_nom = [arr for arr in arrays if ref_nom in arr]
-            arr_denom = [arr for arr in arrays if ref_denom in arr]
-            for a in arr_nom:
-                prefix_nom = a.replace(ref_nom, '')
-                for b in arr_denom:
-                    prefix_denom = b.replace(ref_denom, '')
-                    if prefix_nom == prefix_denom:
-                        # The pairs match — store them as a pair to be processed together
-                        array_pairs.append([a,b])
-                        # Remove them from the main arrays list to avoid double-processing
-                        arrays.remove(a)
-                        arrays.remove(b)
-    # Add the pairs to the arrays list for processing
-    for pair in array_pairs:
-        arrays.append(pair)
+    # Pairs: ratio (reference_arrays) and/or difference (difference_arrays) of matching arrays
+    ratio_pairs = match_pairs(arrays, reference_arrays)
+    diff_pairs = [(a, b, 'difference') for a, b in match_pairs(arrays, difference_arrays)]
+    paired = {x for pair in ratio_pairs + diff_pairs for x in pair[:2]}
+    if not keep_pair_members:
+        arrays = [arr for arr in arrays if arr not in paired]      # as before: only the pair
+    arrays = arrays + ratio_pairs + diff_pairs
 
     # Make an array of array names
-    array_names = []
-    for arr in arrays:
-        if isinstance(arr, (list, tuple)):
-            array_names.append(arr[0] + '-' + arr[1][first_diff_index_simple(arr[0], arr[1]):])
-        else:
-            array_names.append(arr)
+    array_names = [pair_name(arr) for arr in arrays]
 
     # The bins of this call; in sum mode, start again if they differ from the stored ones
     with h5.File(scan_file_path, 'a') as f_out:
@@ -397,7 +415,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     with h5.File(virtual_file_path, 'r') as f:
         row_bytes = 0
         for arr in arrays:
-            for name in (arr if isinstance(arr, (list, tuple)) else [arr]):
+            for name in (arr[:2] if isinstance(arr, (list, tuple)) else [arr]):
                 if f[name].ndim > 1:
                     row_bytes = max(row_bytes, int(np.prod(f[name].shape[1:])) * 8)
     block_mem = largest_step * row_bytes / (1024 ** 2)
@@ -522,12 +540,27 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     with h5.File(virtual_file_path, 'r') as f_in, h5.File(scan_file_path, 'a') as f_out:
         records = dataset_attr_records(f_in)
         for arr, arr_name in zip(arrays, array_names):
+            op = pair_operation(arr)
             sources = []
-            for a in (arr if isinstance(arr, (list, tuple)) else [arr]):
+            for a in (arr[:2] if op else [arr]):
                 sources += source_attrs(f_in, a, records)
-            for suffix in ('_sum', '_mean', '_std'):
+            if op == 'ratio':
+                # a ratio has no unit; the members' units do not apply to it
+                sources = [[it for it in items if it[0].lower() not in ('unit', 'units')] for items in sources]
+            provenance = {'pair_operation': op or '', 'n_std_filter': float(n_std_filter), 'sum_mode': bool(sum_mode)}
+            if op:
+                provenance['pair_members'] = np.array([a.lstrip('/') for a in arr[:2]], dtype=h5.string_dtype())
+            for suffix in ('_sum', '_mean', '_std', '_count', '_n'):
                 if arr_name + suffix in f_out:
-                    merge_attr_lists(sources, f_out[arr_name + suffix])
+                    dset = f_out[arr_name + suffix]
+                    if suffix in ('_sum', '_mean', '_std'):
+                        merge_attr_lists(sources, dset)
+                        if op == 'ratio':
+                            for k in [k for k in dset.attrs if k.lower() in ('unit', 'units')]:
+                                del dset.attrs[k]
+                    for k, v in provenance.items():
+                        dset.attrs[k] = v
+        f_out.attrs['ada_schema'] = ADA_SCHEMA
     
     # remove the contents of the temporary directory
     for filename in os.listdir(tmp_dir):
