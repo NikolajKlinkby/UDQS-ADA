@@ -28,7 +28,7 @@ from .scan_helpers import (
     pair_name,
     pair_operation,
 )
-from .model_helpers import process_model_chunk
+from .model_helpers import process_model_chunk, angle_grid_values, coefficient_keys
 from .limits import ensure_open_file_limit
 from .mask_helpers import binning_changed, write_binning
 from .meta_helpers import RUN_METADATA
@@ -572,7 +572,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
 
 def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection', 
                 harmonics=(0,4,8), reg=1e-8, robust=False, 
-                use_scan_avg=False, angle_index = 1):
+                use_scan_avg=False, angle_index = 1, angle_grid='legacy', bin_offset=0.5):
     """
     Compute model parameters from angular-resolved datasets using parallel
     processing and write results to `Run-<runnr>_ModelData.h5`.
@@ -607,10 +607,23 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         If True, use reduced-scan data during model calculations.
     - angle_index: int, optional
         Index of the angle dimension in the datasets (default 1).
+    - angle_grid: 'legacy' or 'periodic', optional
+        Angles assigned to the bins. 'legacy' (default, as before):
+        linspace(0, 2 pi, n) with the end point included, which stretches the
+        grid by one bin. 'periodic': bin centres 2 pi (b + bin_offset) / n of n
+        equal bins over one turn; projection then sums over the bins.
+    - bin_offset: float, optional
+        Position of the angle inside a bin, in bins, for 'periodic' (default
+        0.5: bin centres of the filesorter's [b, b+1) bins).
 
     Returns:
     - None
-        Model datasets are written into `Run-<runnr>_ModelData.h5`.
+        Model datasets are written into `Run-<runnr>_ModelData.h5`. Next to
+        each '<name>' (coefficients, columns as in its 'harmonic_keys'
+        attribute) the file holds '<name>_resid_rms' (rms over the angles of
+        data - fit) and, for mean-mode reduced data, '<name>_err' (standard
+        errors of the coefficients from '_std' and '_n', angle bins treated as
+        independent; not for robust fits).
     """
     # Determine file paths and prepare temporary directory
     if isinstance(runnr, (list, tuple, np.ndarray)):
@@ -688,7 +701,8 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         shape = dset.shape
         del dset
     # Make some static arrays used in the modeling
-    angles = np.linspace(0, np.pi * 2, shape[angle_index])
+    angles = angle_grid_values(shape[angle_index], angle_grid, bin_offset)
+    periodic = angle_grid == 'periodic'
 
     # Check all arrays have the same leading dimension
     arrays_to_remove = []
@@ -747,6 +761,7 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
                                 use_scan_avg=use_scan_avg,
                                 reduced_scan_path=reduced_scan_path,
                                 angle_index=angle_index,
+                                periodic=periodic,
                             )
                         )
             active_bars = {}
@@ -825,9 +840,23 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
     # The model datasets carry the attributes of the datasets they were computed from
     with h5.File(array_path, 'r') as f_src, h5.File(model_file_path, 'a') as f_model:
         records = dataset_attr_records(f_src)
+        keys = np.array(coefficient_keys(harmonics, method), dtype=h5.string_dtype())
         for arr_name in arrays:
-            if arr_name in f_model:
-                merge_attr_lists(source_attrs(f_src, arr_name, records), f_model[arr_name])
+            if arr_name not in f_model:
+                continue
+            merge_attr_lists(source_attrs(f_src, arr_name, records), f_model[arr_name])
+            has_err = arr_name + '_err' in f_model
+            fit = {'harmonics': np.asarray(harmonics, dtype=np.int64), 'harmonic_keys': keys, 'method': method,
+                   'reg': float(reg), 'robust': bool(robust), 'angle_grid': angle_grid,
+                   'bin_offset': float(bin_offset), 'angles_rad': angles,
+                   'source_dataset': arr_name.lstrip('/'),
+                   'error_model': 'independent_bins' if has_err else 'none'}
+            for suffix in ('', '_err', '_resid_rms'):
+                if arr_name + suffix in f_model:
+                    dset = f_model[arr_name + suffix]
+                    for k, v in fit.items():
+                        dset.attrs[k] = v
+        f_model.attrs['ada_schema'] = ADA_SCHEMA
 
 def mask_data(runnr, dataDir, mask, memory_fraction=0.001):
     if isinstance(runnr, (list, tuple, np.ndarray)):
