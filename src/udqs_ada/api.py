@@ -36,8 +36,50 @@ from .meta_helpers import RUN_METADATA
 
 # Version of the layout of the reduced and model files written by this code, stored as the file
 # attribute 'ada_schema'. 1: per-element counts '_n', '_diff' pairs, model metadata and errors.
-# 2: the source attributes on every dataset (per member for pairs, named in 'member_attrs').
+# 2: the source attributes on every dataset (per member for pairs), 'pumped_member',
+#    differences always pumped - unpumped, grid offset from the data.
 ADA_SCHEMA = 2
+
+
+def _text(v):
+    return v.decode() if isinstance(v, bytes) else str(v)
+
+
+def pumped_member(f, records, a, b):
+    """(index, how) of the pumped array of a pair: 0 for a, 1 for b, or None if the pair is not
+    two chopper states of one signal. Taken from the filesorter's 'pumped' attributes, else from
+    its 'pumped_state' (matched to 'chopper_state' or to the S1 / !S1 name), else - files written
+    before the filesorter recorded it - '!S1' is pumped."""
+    attrs, varying = [], set()
+    for x in (a, b):
+        items, var = merged_items(source_attrs(f, x, records))
+        attrs.append({k: v for k, v, dt in items})
+        varying |= var
+    tokens = [x.rsplit(' ', 1)[-1] for x in (a, b)]
+    chopper = [_text(x['chopper_state']) if 'chopper_state' in x else None for x in attrs]
+    is_states = (chopper[0] is not None and chopper[1] is not None and chopper[0] != chopper[1]) \
+        or sorted(tokens) == ['!S1', 'S1']
+    if not is_states:
+        return None, ''
+    unclear = varying & {'pumped', 'pumped_state', 'chopper_state'}
+    if unclear:
+        raise ValueError(f"Which state is pumped changes within the run ({', '.join(sorted(unclear))} of "
+                         f"{a} / {b}); the pumped - unpumped direction is not defined")
+    pa, pb = attrs[0].get('pumped'), attrs[1].get('pumped')
+    if pa is not None and pb is not None and bool(pa) != bool(pb):
+        return (0 if bool(pa) else 1), "attribute 'pumped'"
+    states = {_text(x['pumped_state']) for x in attrs if 'pumped_state' in x}
+    if len(states) > 1:
+        raise ValueError(f"{a} and {b} disagree about pumped_state: {sorted(states)}")
+    if states:
+        ps = states.pop()
+        for candidates in (chopper, tokens):
+            if ps in candidates and candidates.count(ps) == 1:
+                return candidates.index(ps), "attribute 'pumped_state'"
+        raise ValueError(f"pumped_state {ps!r} matches neither {a} nor {b}")
+    if sorted(tokens) == ['!S1', 'S1']:
+        return tokens.index('!S1'), "default: '!S1' is pumped (no filesorter attributes)"
+    return None, ''
 
 
 def match_pairs(arrays, pairs):
@@ -226,8 +268,13 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         If provided, use these array pairs to compute per-scan-step reference
     - difference_arrays: [str,str] or sequence of [str,str] or None, optional
         Pairs of arrays matched like `reference_arrays`, e.g. ['!S1', 'S1'].
-        For each pair the per-event difference (first - second) is averaged
-        and stored as '<name>_diff', e.g. 'Caen_DT5730SB/CH3 !S1-S1_diff_mean'.
+        For each pair the per-event difference is averaged and stored as
+        '<name>_diff', e.g. 'Caen_DT5730SB/CH3 !S1-S1_diff_mean'. For the two
+        chopper states of a signal it is always pumped - unpumped, whatever the
+        order given, and the name follows that order: the pumped state comes
+        from the filesorter's 'pumped' / 'pumped_state' attributes, or is '!S1'
+        in files without them. It is recorded as 'pumped_member' (also on
+        ratios). Other pairs give first - second.
         Can be combined with `reference_arrays` on the same arrays.
     - keep_pair_members: bool, optional
         If True, the arrays used in `reference_arrays` / `difference_arrays`
@@ -392,6 +439,21 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     # Pairs: ratio (reference_arrays) and/or difference (difference_arrays) of matching arrays
     ratio_pairs = match_pairs(arrays, reference_arrays)
     diff_pairs = [(a, b, 'difference') for a, b in match_pairs(arrays, difference_arrays)]
+    # A difference of chopper states is always pumped - unpumped; a ratio keeps the order given
+    # (its second array is the reference). Which array is pumped is recorded for both.
+    pumped = {}
+    with h5.File(virtual_file_path, 'r') as f:
+        records = dataset_attr_records(f)
+        for k, pair in enumerate(diff_pairs):
+            idx, how = pumped_member(f, records, pair[0], pair[1])
+            if idx == 1:
+                diff_pairs[k] = (pair[1], pair[0], 'difference')
+            if idx is not None:
+                pumped[pair_name(diff_pairs[k])] = (diff_pairs[k][0], how)
+        for pair in ratio_pairs:
+            idx, how = pumped_member(f, records, pair[0], pair[1])
+            if idx is not None:
+                pumped[pair_name(pair)] = (pair[idx], how)
     paired = {x for pair in ratio_pairs + diff_pairs for x in pair[:2]}
     if not keep_pair_members:
         arrays = [arr for arr in arrays if arr not in paired]      # as before: only the pair
@@ -596,6 +658,9 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             provenance = {'pair_operation': op or '', 'n_std_filter': float(n_std_filter), 'sum_mode': bool(sum_mode)}
             if op:
                 provenance['pair_members'] = np.array([a.lstrip('/') for a in arr[:2]], dtype=h5.string_dtype())
+                if arr_name in pumped:
+                    provenance['pumped_member'] = pumped[arr_name][0].lstrip('/')
+                    provenance['pumped_from'] = pumped[arr_name][1]
             for suffix in ('_sum', '_mean', '_std', '_count', '_n'):
                 if arr_name + suffix in f_out:
                     dset = f_out[arr_name + suffix]
@@ -618,7 +683,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
 
 def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection', 
                 harmonics=(0,4,8), reg=1e-8, robust=False, 
-                use_scan_avg=False, angle_index = 1, angle_grid='legacy', bin_offset=0.5,
+                use_scan_avg=False, angle_index = 1, angle_grid='legacy', bin_offset=None,
                 reduced_name='ReducedScan', model_name='ModelData'):
     """
     Compute model parameters from angular-resolved datasets using parallel
@@ -659,9 +724,13 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         linspace(0, 2 pi, n) with the end point included, which stretches the
         grid by one bin. 'periodic': bin centres 2 pi (b + bin_offset) / n of n
         equal bins over one turn; projection then sums over the bins.
-    - bin_offset: float, optional
-        Position of the angle inside a bin, in bins, for 'periodic' (default
-        0.5: bin centres of the filesorter's [b, b+1) bins).
+    - bin_offset: float or None, optional
+        Position of the angle inside a bin, in bins, for 'periodic'. None
+        (default): the 'bin_offset' attribute the filesorter writes on the
+        data (0.5 for its [b, b+1) bins), or 0.5 for data without it. A
+        value given here is used, with a warning if the data says otherwise.
+        With 'periodic', a 'bins_per_turn' attribute must match the number of
+        bins.
     - reduced_name, model_name: str, optional
         File name parts: reads `Run-<runnr>_<reduced_name>.h5` (with
         use_scan_avg) and writes `Run-<runnr>_<model_name>.h5` (defaults
@@ -754,9 +823,31 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         # Get shape from the first array
         shape = dset.shape
         del dset
-    # Make some static arrays used in the modeling
-    angles = angle_grid_values(shape[angle_index], angle_grid, bin_offset)
+    # Make some static arrays used in the modeling. The bin offset and the number of bins per turn
+    # come from the filesorter's attributes on the data, if it wrote them.
+    with h5.File(array_path, 'r') as f_scan:
+        offsets, turns = set(), set()
+        for arr_name in arrays:
+            a = f_scan[arr_name].attrs
+            if 'bin_offset' in a:
+                offsets.add(float(a['bin_offset']))
+            if 'bins_per_turn' in a:
+                turns.add(int(a['bins_per_turn']))
+    if len(offsets) > 1:
+        raise ValueError(f"The arrays have different bin_offset attributes: {sorted(offsets)}")
+    data_offset = offsets.pop() if offsets else None
+    if bin_offset is None:
+        bin_offset, offset_from = (data_offset, 'data') if data_offset is not None else (0.5, 'default')
+    else:
+        offset_from = 'argument'
+        if data_offset is not None and not np.isclose(bin_offset, data_offset):
+            warnings.warn(f"bin_offset={bin_offset} given, but the data's bin_offset attribute is {data_offset}; "
+                          f"using {bin_offset}", stacklevel=2)
     periodic = angle_grid == 'periodic'
+    if periodic and turns and turns != {shape[angle_index]}:
+        raise ValueError(f"angle_grid='periodic' needs one full turn per row: the data has {shape[angle_index]} "
+                         f"bins but bins_per_turn = {sorted(turns)}")
+    angles = angle_grid_values(shape[angle_index], angle_grid, bin_offset)
 
     # Check all arrays have the same leading dimension
     arrays_to_remove = []
@@ -908,7 +999,7 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
             has_err = arr_name + '_err' in f_model
             fit = {'harmonics': np.asarray(harmonics, dtype=np.int64), 'harmonic_keys': keys, 'method': method,
                    'reg': float(reg), 'robust': bool(robust), 'angle_grid': angle_grid,
-                   'bin_offset': float(bin_offset), 'angles_rad': angles,
+                   'bin_offset': float(bin_offset), 'bin_offset_from': offset_from, 'angles_rad': angles,
                    'source_dataset': arr_name.lstrip('/'),
                    'error_model': 'independent_bins' if has_err else 'none'}
             for suffix in ('', '_err', '_resid_rms'):
