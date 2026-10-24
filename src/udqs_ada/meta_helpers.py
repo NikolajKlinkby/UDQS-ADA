@@ -31,6 +31,8 @@ VARYING = 'ada_varying'                # run group attribute: items that were no
 VARYING_ATTRS = 'ada_varying_attrs'    # dataset attribute: attributes that were not constant
 DATASET_ATTRS = 'dataset_attrs'        # run subgroup: a copy of the dataset attributes
 MAX_COPY_BYTES = 1 << 20               # subgroup datasets larger than this are not copied
+BIN_STATS = 'bin_stats'                # controller subgroup with per-bin shot counts and std (data, not settings)
+MEMBER_ATTRS = 'member_attrs'          # pair dataset attribute: attributes stored per member
 
 # Event attributes that ADA already turns into per-event datasets
 _SCAN_ATTRS = ('scan_step', 'scan_cycle')
@@ -108,8 +110,8 @@ def _snapshot(f, event_key):
                 # attributes of a data set that ADA turns into a virtual dataset
                 for k, v, dt in attr_items(obj):
                     snap[('dset', group + '/' + name, k)] = (v, dt)
-            elif isinstance(obj, h5.Group):
-                # a settings subgroup such as config: copied whole
+            elif isinstance(obj, h5.Group) and name != BIN_STATS:
+                # a settings subgroup such as config: copied whole (bin_stats is per-event data)
                 def visit(rel, item, base=group + '/' + name):
                     path = base + ('/' + rel if rel else '')
                     if isinstance(item, h5.Group):
@@ -211,15 +213,18 @@ class RunMetadata:
         return grp
 
 
-def collect_run_metadata(file_list, progress=None):
-    """Read the constant metadata of a run from its raw files (first and last event of each).
+def collect_run_metadata(file_list, progress=None, every_event=False):
+    """Read the constant metadata of a run from its raw files and check that it is constant.
+    By default the first, middle and last event of every file are compared; with
+    every_event=True all events are (about 1 ms per dataset and event).
     progress(i, n) is called after each file."""
     meta = RunMetadata()
     seen_per_event = []
     for i, file in enumerate(file_list):
         with h5.File(file, 'r', swmr=True) as f:
             keys = _event_keys(f)
-            for key in dict.fromkeys(keys[:1] + keys[-1:]):
+            sample = keys if every_event else keys[:1] + keys[len(keys) // 2:len(keys) // 2 + 1] + keys[-1:]
+            for key in dict.fromkeys(sample):
                 snap = _snapshot(f, key)
                 meta.add(snap)
                 seen_per_event.append(set(snap))
@@ -295,6 +300,17 @@ def merge_attr_lists(sources, dst):
     """merge_dataset_attrs for attributes already read with attr_items."""
     if not sources:
         return
+    items, varying = merged_items(sources)
+    write_attrs(dst, items)
+    if varying:
+        dst.attrs[VARYING_ATTRS] = np.array(sorted(varying), dtype=h5.string_dtype())
+
+
+def merged_items(sources):
+    """(items, varying) for several attribute lists (combined runs): attributes missing from some
+    source are left out; ones whose value differs keep the first value and are named in varying."""
+    if not sources:
+        return [], set()
     lists = [dict((k, (v, dt)) for k, v, dt in items if k != VARYING_ATTRS) for items in sources]
     varying = set()
     for items in sources:
@@ -308,6 +324,43 @@ def merge_attr_lists(sources, dst):
         if not all(_same(v, other[k][0]) for other in lists[1:]):
             varying.add(k)
         items.append((k, v, dt))
-    write_attrs(dst, items)
+    return items, varying
+
+
+def attr_dict(sources):
+    """{name: value} of the merged attributes of one dataset."""
+    return {k: v for k, v, dt in merged_items(sources)[0]}
+
+
+def pair_items(sources_a, sources_b, drop=()):
+    """(items, varying) for a dataset made from two arrays (ratio or difference). Attributes equal
+    for both members are kept as they are; scalar attributes that differ between the members (such
+    as chopper_state or pumped) are stored as two-element arrays in member order and named in the
+    attribute member_attrs. Names in `drop` are left out."""
+    a, var_a = merged_items(sources_a)
+    b, var_b = merged_items(sources_b)
+    b = {k: (v, dt) for k, v, dt in b}
+    items, varying, per_member = [], var_a | var_b, []
+    for k, v, dt in a:
+        if k in drop or k == MEMBER_ATTRS or k not in b:
+            continue
+        vb = b[k][0]
+        if _same(v, vb):
+            items.append((k, v, dt))
+        elif np.ndim(v) == 0 and np.ndim(vb) == 0:
+            pair = np.array([v, vb], dtype=h5.string_dtype() if isinstance(v, (str, bytes)) or isinstance(vb, (str, bytes)) else None)
+            items.append((k, pair, pair.dtype))
+            per_member.append(k)
+        else:
+            items.append((k, v, dt))
+            varying.add(k)
+    if per_member:
+        items.append((MEMBER_ATTRS, np.array(sorted(per_member), dtype=object), h5.string_dtype()))
+    return items, varying
+
+
+def write_items(dst, items, varying, drop=()):
+    """Write merged attributes (and the list of varying ones) onto a dataset."""
+    write_attrs(dst, [it for it in items if it[0] not in drop])
     if varying:
         dst.attrs[VARYING_ATTRS] = np.array(sorted(varying), dtype=h5.string_dtype())

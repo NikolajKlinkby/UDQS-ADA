@@ -5,7 +5,7 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import get_context
 
-from .meta_helpers import RUN_METADATA, collect_run_metadata, merge_attr_lists, write_run_metadata
+from .meta_helpers import BIN_STATS, RUN_METADATA, collect_run_metadata, merge_attr_lists, write_run_metadata
 
 def progress_bar(iteration, total, prefix='', length=50, every=100):
     if iteration % every == 0 or iteration == total:
@@ -84,9 +84,10 @@ def list_h5_datasets(h5_file, path="/"):
     h5_file[path].visit(visitor)
     return datasets
 
-def _read_metadata(fileList):
+def _read_metadata(fileList, every_event=False):
     """Run settings, channel configuration and dataset attributes (see meta_helpers.py)."""
-    return collect_run_metadata(fileList, progress=lambda i, n: progress_bar(i, n, prefix='Reading run settings', every=1))
+    return collect_run_metadata(fileList, progress=lambda i, n: progress_bar(i, n, prefix='Reading run settings', every=1),
+                                every_event=every_event)
 
 def process_event_group(f, file, key, common_fields, vsource_lists, abs_file=None):
     # Every HDF5 object is opened once and kept in a local variable. Looking a group or dataset
@@ -147,11 +148,16 @@ def process_event_group(f, file, key, common_fields, vsource_lists, abs_file=Non
             else:
                 vsource_lists[group + '/' + attr_key].append(np.array([attr_value], dtype=np.float64))
 
-        for dataset in grp.keys():
-            obj = grp[dataset]
+        # the controller's datasets, and the per-bin shot statistics in its bin_stats subgroup
+        # (the path is built from the names: asking a dataset for its name is a library call)
+        members = [(group + '/', d, grp[d]) for d in grp.keys()]
+        for _, name, obj in members[:]:
+            if name == BIN_STATS and isinstance(obj, h5.Group):
+                members += [(group + '/' + BIN_STATS + '/', d, obj[d]) for d in obj.keys()]
+        for prefix, name, obj in members:
             if isinstance(obj, h5.Dataset):
-                dataset_path = obj.name
-                dataset_name = group + '/' + dataset_path.split("/")[-1]
+                dataset_name = prefix + name
+                dataset_path = '/' + key + '/' + dataset_name
                 dataset_shape = obj.shape
                 dataset_dtype = obj.dtype
 
@@ -220,7 +226,7 @@ def process_files(fileList, common_fields, last_event, vsource_lists, n_workers=
             "compute_scan_avg); otherwise use n_workers=1."
         ) from e
 
-def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_workers=1):
+def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_workers=1, check_all_events=False):
     """
     Internal helper that builds (or updates) the virtual dataset file for a
     single run. This inspects HDF5 files in `dataDir/Run-<runnr>`, identifies
@@ -301,7 +307,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
                             if eventnr < first_event:
                                 first_event = eventnr
                 first_event -= 1
-                meta = _read_metadata(fileList)
+                meta = _read_metadata(fileList, check_all_events)
                 vsource_lists = {}
                 common_fields = ['scan_step', 'scan_cycle', 'filenr', 'eventnr', 'proc_time', 'rep_rate', 'timestamp', 'position']
                 process_files(files_to_process, common_fields, last_event-first_event, vsource_lists, n_workers=n_workers)
@@ -369,7 +375,7 @@ def _create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wo
             os.remove(vds_file)
             print(f"Removed existing virtual dataset: {vds_file}")
     print(f"Creating new virtual dataset at: {vds_file}")
-    meta = _read_metadata(fileList)
+    meta = _read_metadata(fileList, check_all_events)
     with h5.File(vds_file, 'w') as vds:
         vsource_lists = {}
         common_fields = ['scan_step', 'scan_cycle', 'filenr', 'eventnr', 'proc_time', 'rep_rate', 'timestamp', 'position']

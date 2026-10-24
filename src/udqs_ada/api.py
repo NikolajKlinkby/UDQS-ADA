@@ -27,6 +27,7 @@ from .scan_helpers import (
     first_diff_index_simple,
     pair_name,
     pair_operation,
+    is_bin_stats,
 )
 from .model_helpers import process_model_chunk, angle_grid_values, coefficient_keys
 from .limits import ensure_open_file_limit
@@ -35,7 +36,8 @@ from .meta_helpers import RUN_METADATA
 
 # Version of the layout of the reduced and model files written by this code, stored as the file
 # attribute 'ada_schema'. 1: per-element counts '_n', '_diff' pairs, model metadata and errors.
-ADA_SCHEMA = 1
+# 2: the source attributes on every dataset (per member for pairs, named in 'member_attrs').
+ADA_SCHEMA = 2
 
 
 def match_pairs(arrays, pairs):
@@ -52,10 +54,11 @@ def match_pairs(arrays, pairs):
                 if a.replace(nom, '') == b.replace(denom, '') and [a, b] not in found:
                     found.append([a, b])
     return found
-from .meta_helpers import copy_run_metadata, dataset_attr_records, merge_attr_lists, source_attrs
+from .meta_helpers import (copy_run_metadata, dataset_attr_records, merge_attr_lists, merged_items, pair_items,
+                           source_attrs, write_items)
 
 
-def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_workers=1):
+def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_workers=1, check_all_events=False):
     """
     Create (or combine) a virtual HDF5 dataset file for a run or multiple runs.
 
@@ -82,6 +85,16 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         (default 1: read them one after the other). The result is the same
         for any value. With more than one, a script must make this call
         inside `if __name__ == '__main__':`, as for `compute_scan_avg`.
+    - check_all_events: bool, optional
+        Settings and dataset attributes (e.g. the filesorter's) are checked
+        to be constant over the run; ones that are not are named in
+        'ada_varying' / 'ada_varying_attrs' and reported with a warning. By
+        default the first, middle and last event of every raw file are
+        compared. True compares every event (about 1 ms per dataset and
+        event, e.g. 1.5 minutes for 16,000 events with 6 datasets each).
+    Raw datasets in a controller's 'bin_stats' subgroup (per-bin shot counts
+    and standard deviations) become virtual datasets like the others; they
+    are never averaged or modelled as signals.
 
     Returns:
     - int
@@ -98,7 +111,8 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         files_changed = 0
         for r in runnr:
             vds_files.append(os.path.join(dataDir, 'Run-' + r + '_VirtualData.h5'))
-            files_changed += _create_virtual_file(r,dataDir, fileprefix=fileprefix, overwrite=overwrite, n_workers=n_workers)
+            files_changed += _create_virtual_file(r,dataDir, fileprefix=fileprefix, overwrite=overwrite, n_workers=n_workers,
+                                                  check_all_events=check_all_events)
         run_str = "-".join(runnr)
         combined_vds = os.path.join(dataDir, f"Run-{run_str}_VirtualData.h5")
         if files_changed == 0 and os.path.exists(combined_vds) and not overwrite:
@@ -164,7 +178,8 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         print(f"Combined virtual dataset written: {combined_vds}")
         return 1
     else:
-        return _create_virtual_file(runnr,dataDir, fileprefix=fileprefix, overwrite=None, n_workers=n_workers)
+        return _create_virtual_file(runnr,dataDir, fileprefix=fileprefix, overwrite=None, n_workers=n_workers,
+                                    check_all_events=check_all_events)
 
 def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, memory_fraction=0.001, sum_mode=True, n_workers=4, 
                      scan_step_array=None, n_scan_bins=None, reference_arrays=None, mask_before_binning=False,
@@ -244,6 +259,10 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         In mean mode every '<name>_mean' comes with '<name>_std' (scatter of the
         events kept by the outlier filter) and '<name>_n' (number of events kept,
         per element), so '<name>_std / sqrt(<name>_n)' is the standard error.
+        Every dataset carries the attributes of its source data (e.g. the
+        filesorter's). For a pair, attributes that differ between the two
+        members (e.g. 'chopper_state') are stored as [first, second] arrays in
+        'pair_members' order and named in 'member_attrs'.
     """
     # High-level steps:
     # 1. Expand input array/group paths to concrete dataset paths.
@@ -289,11 +308,14 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             elif obj_type is not None and issubclass(obj_type, h5.Group) and not internal:
                 expanded_arrays.extend(list_h5_datasets(f, arr))
             elif obj_type is not None and issubclass(obj_type, h5.Dataset) and not internal:
+                if is_bin_stats(arr):
+                    raise ValueError(f"{arr} holds shot statistics (bin_stats), which are not averaged as signals")
                 expanded_arrays.append('/' + arr.lstrip('/'))
             else:
                 raise ValueError(f"Invalid array/group path: {arr}")
     gc.collect()
-    arrays = expanded_arrays
+    # shot statistics (bin_stats) are not signals
+    arrays = [arr for arr in expanded_arrays if not is_bin_stats(arr)]
 
     print(f"Found {len(arrays)} datasets to process.")
     
@@ -564,23 +586,23 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         records = dataset_attr_records(f_in)
         for arr, arr_name in zip(arrays, array_names):
             op = pair_operation(arr)
-            sources = []
-            for a in (arr[:2] if op else [arr]):
-                sources += source_attrs(f_in, a, records)
-            if op == 'ratio':
-                # a ratio has no unit; the members' units do not apply to it
-                sources = [[it for it in items if it[0].lower() not in ('unit', 'units')] for items in sources]
+            if op:
+                # attributes the members share are kept; ones that differ (chopper_state, pumped)
+                # become two-element arrays in pair_members order
+                items, varying = pair_items(source_attrs(f_in, arr[0], records), source_attrs(f_in, arr[1], records))
+            else:
+                items, varying = merged_items(source_attrs(f_in, arr, records))
+            units = [k for k, v, dt in items if k.lower() in ('unit', 'units')]
             provenance = {'pair_operation': op or '', 'n_std_filter': float(n_std_filter), 'sum_mode': bool(sum_mode)}
             if op:
                 provenance['pair_members'] = np.array([a.lstrip('/') for a in arr[:2]], dtype=h5.string_dtype())
             for suffix in ('_sum', '_mean', '_std', '_count', '_n'):
                 if arr_name + suffix in f_out:
                     dset = f_out[arr_name + suffix]
-                    if suffix in ('_sum', '_mean', '_std'):
-                        merge_attr_lists(sources, dset)
-                        if op == 'ratio':
-                            for k in [k for k in dset.attrs if k.lower() in ('unit', 'units')]:
-                                del dset.attrs[k]
+                    no_unit = op == 'ratio' or suffix in ('_count', '_n')     # a ratio and a count have no unit
+                    for k in [k for k in dset.attrs if no_unit and k.lower() in ('unit', 'units')]:
+                        del dset.attrs[k]
+                    write_items(dset, items, varying, drop=units if no_unit else ())
                     for k, v in provenance.items():
                         dset.attrs[k] = v
         f_out.attrs['ada_schema'] = ADA_SCHEMA
@@ -652,7 +674,8 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         attribute) the file holds '<name>_resid_rms' (rms over the angles of
         data - fit) and, for mean-mode reduced data, '<name>_err' (standard
         errors of the coefficients from '_std' and '_n', angle bins treated as
-        independent; not for robust fits).
+        independent; not for robust fits). Every dataset carries the
+        attributes of its source data.
     """
     # Determine file paths and prepare temporary directory
     if isinstance(runnr, (list, tuple, np.ndarray)):
@@ -713,6 +736,8 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
     # Use only datasets with expected suffixes if found otherwise try original list
     if len(expanded_arrays) != 0:
         arrays = expanded_arrays
+    # shot statistics (bin_stats) are not signals
+    arrays = [arr for arr in arrays if not is_bin_stats(arr)]
     
     # get the shape of the datasets and make sure the model_file is created
     with h5.File(array_path, 'r') as f_scan, h5.File(model_file_path, 'w') as f_m:
@@ -879,7 +904,7 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         for arr_name in arrays:
             if arr_name not in f_model:
                 continue
-            merge_attr_lists(source_attrs(f_src, arr_name, records), f_model[arr_name])
+            sources = source_attrs(f_src, arr_name, records)
             has_err = arr_name + '_err' in f_model
             fit = {'harmonics': np.asarray(harmonics, dtype=np.int64), 'harmonic_keys': keys, 'method': method,
                    'reg': float(reg), 'robust': bool(robust), 'angle_grid': angle_grid,
@@ -889,6 +914,7 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
             for suffix in ('', '_err', '_resid_rms'):
                 if arr_name + suffix in f_model:
                     dset = f_model[arr_name + suffix]
+                    merge_attr_lists(sources, dset)            # the data's attributes, e.g. the filesorter's
                     for k, v in fit.items():
                         dset.attrs[k] = v
         f_model.attrs['ada_schema'] = ADA_SCHEMA

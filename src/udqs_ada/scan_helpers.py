@@ -31,6 +31,12 @@ def pair_name(arr):
     return name + '_diff' if pair_operation(arr) == 'difference' else name
 
 
+def is_bin_stats(path):
+    """True for the per-bin shot statistics datasets (controller subgroup 'bin_stats'): not signals,
+    so they are never averaged or modelled themselves."""
+    return '/bin_stats/' in '/' + path.strip('/') + '/'
+
+
 def combine(data, ref, op):
     """Per-event value of a pair: data / ref (0 where ref is 0), or data - ref."""
     if op == 'difference':
