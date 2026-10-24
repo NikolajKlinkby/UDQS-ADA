@@ -28,6 +28,7 @@ from .scan_helpers import (
     pair_name,
     pair_operation,
     is_bin_stats,
+    bin_stats_paths,
 )
 from .model_helpers import process_model_chunk, angle_grid_values, coefficient_keys
 from .limits import ensure_open_file_limit
@@ -37,7 +38,8 @@ from .meta_helpers import RUN_METADATA
 # Version of the layout of the reduced and model files written by this code, stored as the file
 # attribute 'ada_schema'. 1: per-element counts '_n', '_diff' pairs, model metadata and errors.
 # 2: the source attributes on every dataset (per member for pairs), 'pumped_member',
-#    differences always pumped - unpumped, grid offset from the data.
+#    differences always pumped - unpumped, grid offset from the data, and shot-level errors
+#    '_shot_err' from the filesorter's bin_stats.
 ADA_SCHEMA = 2
 
 
@@ -136,7 +138,7 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         event, e.g. 1.5 minutes for 16,000 events with 6 datasets each).
     Raw datasets in a controller's 'bin_stats' subgroup (per-bin shot counts
     and standard deviations) become virtual datasets like the others; they
-    are never averaged or modelled as signals.
+    are used for shot-level errors and never averaged as signals.
 
     Returns:
     - int
@@ -304,8 +306,12 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     - None
         Results are written into `Run-<runnr>_ReducedScan.h5` inside `dataDir`.
         In mean mode every '<name>_mean' comes with '<name>_std' (scatter of the
-        events kept by the outlier filter) and '<name>_n' (number of events kept,
-        per element), so '<name>_std / sqrt(<name>_n)' is the standard error.
+        events kept by the outlier filter, divisor n) and '<name>_n' (number of
+        events kept, per element), so '<name>_std / sqrt(<name>_n - 1)' is the
+        standard error. If the raw files have the filesorter's 'bin_stats'
+        (shot counts and standard deviations per bin), '<name>_shot_err' is the
+        shot-noise standard error of each mean, combined over the kept events;
+        the 'bin_stats' datasets are not averaged themselves.
         Every dataset carries the attributes of its source data (e.g. the
         filesorter's). For a pair, attributes that differ between the two
         members (e.g. 'chopper_state') are stored as [first, second] arrays in
@@ -361,7 +367,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             else:
                 raise ValueError(f"Invalid array/group path: {arr}")
     gc.collect()
-    # shot statistics (bin_stats) are not signals
+    # shot statistics (bin_stats) are not signals: they go into the '_shot_err' of their arrays
     arrays = [arr for arr in expanded_arrays if not is_bin_stats(arr)]
 
     print(f"Found {len(arrays)} datasets to process.")
@@ -520,13 +526,16 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
     largest_step = int(groups.counts.max()) if n_steps else 0
     with h5.File(virtual_file_path, 'r') as f:
         row_bytes = 0
+        has_stats = False
         for arr in arrays:
             for name in (arr[:2] if isinstance(arr, (list, tuple)) else [arr]):
                 if f[name].ndim > 1:
                     row_bytes = max(row_bytes, int(np.prod(f[name].shape[1:])) * 8)
+                has_stats = has_stats or bin_stats_paths(name)[0] in f
     block_mem = largest_step * row_bytes / (1024 ** 2)
-    # ... plus the batch of events a worker reads at once (the array and its reference array)
-    read_mem = 2 * max(READ_BLOCK_BYTES / (1024 ** 2), block_mem)
+    # ... plus the batch of events a worker reads at once (the array and its reference array,
+    # and their shot counts and standard deviations if there are any)
+    read_mem = (6 if has_stats else 2) * max(READ_BLOCK_BYTES / (1024 ** 2), block_mem)
     max_mem = max_mem * 2 + read_mem + 6 * block_mem
     print(f'Assuming worker size {max_mem:.2f} MB (largest scan step: {largest_step} events, {block_mem:.2f} MB)')
     # Run a single dry-run worker to estimate per-worker memory needs.
@@ -661,7 +670,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
                 if arr_name in pumped:
                     provenance['pumped_member'] = pumped[arr_name][0].lstrip('/')
                     provenance['pumped_from'] = pumped[arr_name][1]
-            for suffix in ('_sum', '_mean', '_std', '_count', '_n'):
+            for suffix in ('_sum', '_mean', '_std', '_shot_err', '_count', '_n'):
                 if arr_name + suffix in f_out:
                     dset = f_out[arr_name + suffix]
                     no_unit = op == 'ratio' or suffix in ('_count', '_n')     # a ratio and a count have no unit
@@ -743,8 +752,9 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
         attribute) the file holds '<name>_resid_rms' (rms over the angles of
         data - fit) and, for mean-mode reduced data, '<name>_err' (standard
         errors of the coefficients from '_std' and '_n', angle bins treated as
-        independent; not for robust fits). Every dataset carries the
-        attributes of its source data.
+        independent; not for robust fits). With '<name>_shot_err' in the
+        reduced data, '<name>_shot_err' holds the coefficients' shot-noise
+        errors. Every dataset carries the attributes of its source data.
     """
     # Determine file paths and prepare temporary directory
     if isinstance(runnr, (list, tuple, np.ndarray)):
@@ -996,18 +1006,22 @@ def compute_model(runnr, dataDir, arrays, n_workers=6, method='projection',
             if arr_name not in f_model:
                 continue
             sources = source_attrs(f_src, arr_name, records)
-            has_err = arr_name + '_err' in f_model
+            has_err = arr_name + '_err' in f_model or arr_name + '_shot_err' in f_model
             fit = {'harmonics': np.asarray(harmonics, dtype=np.int64), 'harmonic_keys': keys, 'method': method,
                    'reg': float(reg), 'robust': bool(robust), 'angle_grid': angle_grid,
                    'bin_offset': float(bin_offset), 'bin_offset_from': offset_from, 'angles_rad': angles,
                    'source_dataset': arr_name.lstrip('/'),
                    'error_model': 'independent_bins' if has_err else 'none'}
-            for suffix in ('', '_err', '_resid_rms'):
+            error_source = {'_err': "event scatter: '_std' / sqrt('_n' - 1) per bin",
+                            '_shot_err': "shot statistics: '_shot_err' per bin, from the filesorter's bin_stats"}
+            for suffix in ('', '_err', '_shot_err', '_resid_rms'):
                 if arr_name + suffix in f_model:
                     dset = f_model[arr_name + suffix]
                     merge_attr_lists(sources, dset)            # the data's attributes, e.g. the filesorter's
                     for k, v in fit.items():
                         dset.attrs[k] = v
+                    if suffix in error_source:
+                        dset.attrs['error_source'] = error_source[suffix]
         f_model.attrs['ada_schema'] = ADA_SCHEMA
 
 def mask_data(runnr, dataDir, mask, memory_fraction=0.001):

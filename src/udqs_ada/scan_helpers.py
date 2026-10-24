@@ -37,6 +37,28 @@ def is_bin_stats(path):
     return '/bin_stats/' in '/' + path.strip('/') + '/'
 
 
+def bin_stats_paths(arr):
+    """Paths of the shot counts and standard deviations belonging to an array:
+    'G/X' -> ('G/bin_stats/X_n', 'G/bin_stats/X_std')."""
+    parent, name = ('/' + arr.lstrip('/')).rsplit('/', 1)
+    return parent + '/bin_stats/' + name + '_n', parent + '/bin_stats/' + name + '_std'
+
+
+def shot_variance(data, n, std, op=None, ref=None, n_ref=None, std_ref=None):
+    """Shot-noise variance of each event's value (per bin), from the shot counts and standard
+    deviations of the bins: std^2/n for one array; the two added for a difference; propagated
+    for a ratio. NaN where a bin has no shots."""
+    with np.errstate(divide='ignore', invalid='ignore'):
+        var = np.where(n > 0, std.astype(float) ** 2 / n, np.nan)
+        if op is None:
+            return var
+        var_ref = np.where(n_ref > 0, std_ref.astype(float) ** 2 / n_ref, np.nan)
+        if op == 'difference':
+            return var + var_ref
+        ratio = np.where(ref != 0, data / ref, np.nan)
+        return ratio ** 2 * (var / data.astype(float) ** 2 + var_ref / ref.astype(float) ** 2)
+
+
 def combine(data, ref, op):
     """Per-event value of a pair: data / ref (0 where ref is 0), or data - ref."""
     if op == 'difference':
@@ -110,6 +132,16 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
             # events that went into each element of the mean (after the outlier filter)
             f_tmp_n = f_tmp.create_dataset(f"{arr_name}_n", shape=data_shape, dtype=np.int32, chunks=chunk_shape)
 
+        # Shot statistics of the bins (filesorter 'bin_stats'), if every array involved has them:
+        # the shot-noise standard error of each mean, '<name>_shot_err' (mean mode)
+        stats = None
+        if not sum_mode:
+            paths = [bin_stats_paths(a) for a in (arr[:2] if ref_arr_available else [arr])]
+            if all(p in f_in and f_in[p].shape == _data_shape for pair in paths for p in pair):
+                stats = [(f_in[pn], f_in[ps]) for pn, ps in paths]
+                f_tmp_shot = f_tmp.create_dataset(f"{arr_name}_shot_err", shape=data_shape, dtype='f', chunks=chunk_shape)
+        stats_batch = None
+
         # Events are read for a batch of steps at a time (see READ_BLOCK_BYTES); a batch always
         # holds at least one whole step.
         row_bytes = max(1, int(np.prod(_data_shape[1:])) * data.dtype.itemsize)
@@ -127,13 +159,22 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
                 while batch_end < len(chunk_indices) and n_batch + len(step_events[batch_end]) <= events_per_read:
                     n_batch += len(step_events[batch_end])
                     batch_end += 1
-                del data_batch, ref_batch
+                del data_batch, ref_batch, stats_batch
                 batch_events = np.unique(np.concatenate(step_events[idx:batch_end])) if n_batch else np.empty(0, dtype=np.int64)
                 data_batch = read_events(data, batch_events)
                 ref_batch = read_events(ref_data, batch_events) if ref_arr_available else None
+                stats_batch = [(read_events(dn, batch_events), read_events(ds, batch_events)) for dn, ds in stats] if stats else None
 
             indices = step_events[idx]
             rows = np.searchsorted(batch_events, indices)      # where this step's events sit in the batch
+            shot_var = None
+            if stats_batch is not None and len(indices):
+                (n_a, s_a), *rest = [(n[rows], sd[rows]) for n, sd in stats_batch]
+                if ref_arr_available:
+                    (n_b, s_b), = rest
+                    shot_var = shot_variance(data_batch[rows], n_a, s_a, op, ref_batch[rows], n_b, s_b)
+                else:
+                    shot_var = shot_variance(data_batch[rows], n_a, s_a)
             if sum_mode:
                 if len(indices) == 0:
                     step_val = np.zeros(_data_shape[1:])
@@ -146,10 +187,12 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
                     mean_step = np.zeros(_data_shape[1:], dtype=float)
                     mean_std_step = np.zeros(_data_shape[1:], dtype=float)
                     n_step = np.zeros(_data_shape[1:], dtype=np.int32)
+                    shot_err = np.full(_data_shape[1:], np.nan)
                 elif len(indices) == 1:
                     mean_step = np.array(combine(data_batch[rows[0]], ref_batch[rows[0]], op), dtype=float) if ref_arr_available else np.array(data_batch[rows[0]], dtype=float)
                     mean_std_step = np.zeros_like(mean_step)
                     n_step = np.ones(_data_shape[1:], dtype=np.int32)
+                    shot_err = np.sqrt(shot_var[0]) if shot_var is not None else None
                 else:
                     block = combine(data_batch[rows], ref_batch[rows], op) if ref_arr_available else data_batch[rows]
                     n_std = n_std_filter
@@ -183,10 +226,16 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
                     total_count = np.where(total_count == 0, 1, total_count)
                     mean_step = sums / total_count
                     mean_std_step = np.sqrt(np.maximum(sumsq / total_count - mean_step**2, 0))
+                    # shot-noise error of the mean of the kept events: sqrt(sum of their variances) / count
+                    # (NaN where a kept event has no shot statistics for that bin)
+                    shot_err = (np.sqrt(np.sum(np.where(mask_ok, shot_var, 0.0), axis=0)) / total_count
+                                if shot_var is not None else None)
                     del block, filtered_block, mask_ok, median_step, std_step, valid_counts, sums, sumsq, total_count
                 f_tmp_std[idx, :] = mean_std_step
                 f_tmp_mean[idx, :] = mean_step
                 f_tmp_n[idx, :] = n_step
+                if stats is not None:
+                    f_tmp_shot[idx, :] = shot_err
             local_count += 1
             if local_count % batch_size == 0 or idx == len(chunk_indices) - 1:
                 with lock:
@@ -195,11 +244,11 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
             if sum_mode:
                 del step_val, indices, rows
             else:
-                del mean_step, mean_std_step, n_step, indices, rows
+                del mean_step, mean_std_step, n_step, shot_var, indices, rows
             # No gc.collect() here: the arrays of a step are freed as soon as they are deleted
             # (numpy arrays have no reference cycles), while a full collection costs tens of
             # milliseconds - far more than the step itself. One collection per chunk follows below.
-        del data_batch, ref_batch, batch_events
+        del data_batch, ref_batch, stats_batch, batch_events
         if sum_mode:
             f_tmp_sum.flush()
             f_tmp_count.flush()

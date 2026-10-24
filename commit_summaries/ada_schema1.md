@@ -52,7 +52,7 @@ row with `single_step`:
   - The `'legacy'` grid, `linspace(0, 2π, n)`, stays the default. It has the same mean angle, so it doesn't rotate the frame; it stretches it by one bin.
   - Measured on synthetic data at the filesorter's bin centres: legacy returns harmonic 12 at 0.97 of its true amplitude; periodic recovers every coefficient to 4·10⁻⁶ of a 1000-count signal.
 - **Harmonics:** labelled in ψ (the waveplate angle over one turn). `I1` is once per waveplate turn, and ψ-harmonic *k* is polarization harmonic *k*/2. Translating to polarization names is RAX's job.
-- **Chopper states:** `S1` is the chopper-signal-high state. That `!S1` is pumped is an assumption until the filesorter records the hardware convention as an attribute. ADA only computes "first − second" of the pair you give it, so nothing in ADA depends on which state is pumped.
+- **Chopper states:** `S1` is the chopper-signal-high state. That `!S1` is pumped is an assumption until the filesorter records the hardware convention as an attribute. ADA only computes "first − second" of the pair you give it, so nothing in ADA depends on which state is pumped. *Schema 2 changes this: the difference of two chopper states is always pumped − unpumped, from the filesorter's `pumped_state` (see `sorter_schema2.md`).*
 
 ## Errors
 
@@ -67,7 +67,7 @@ harmonic, for both the unpumped data and the difference.
 **Limits:**
 - **Common-mode noise** (a gain varying from event to event, like laser drift) correlates the bins. With 0.2% common-mode noise, `_err` of the unpumped `I0` is 5× too small. The other harmonics stay within 10%, and the difference is unaffected because the drift cancels per event. Use the scatter between rows to cross-check `I0` errors.
 - **The outlier filter shrinks `_std`.** With the default `n_std_filter=1`, `_std` was 0.45 of the true scatter in the same test. Use `n_std_filter` ≥ 3 when the errors matter; the value is recorded on every dataset.
-- **Not per shot:** events hold per-bin averages over many shots, so these are event-level errors. Per-bin shot counts are a planned filesorter addition.
+- **Not per shot:** events hold per-bin averages over many shots, so these are event-level errors. Per-bin shot counts are a planned filesorter addition. *Schema 2 adds shot-level errors `_shot_err` from the filesorter's `bin_stats` (see `sorter_schema2.md`).*
 
 ## Fixes included
 

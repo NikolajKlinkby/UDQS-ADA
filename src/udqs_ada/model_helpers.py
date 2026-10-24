@@ -85,6 +85,10 @@ def process_model_chunk(
             have_err = (operator is not None and base is not None and base + '_std' in f_red
                         and base + '_n' in f_red and f_red[base + '_n'].shape == shape_red)
             dset_e = f_tmp.create_dataset(arr_name + '_err', shape=new_shape, dtype='f') if have_err else None
+            # shot-noise standard errors per element, from the filesorter's bin_stats (mean mode only)
+            have_shot = (operator is not None and base is not None and base + '_shot_err' in f_red
+                         and f_red[base + '_shot_err'].shape == shape_red)
+            dset_s = f_tmp.create_dataset(arr_name + '_shot_err', shape=new_shape, dtype='f') if have_shot else None
 
             local_count = 0
             for idx, i in enumerate(chunk_indices):
@@ -104,6 +108,9 @@ def process_model_chunk(
                 dset_r[idx] = resid_rms
                 if have_err:
                     dset_e[idx] = err
+                if have_shot:
+                    se_shot = np.moveaxis(f_red[base + '_shot_err'][i], angle_axis_in_slice, 0).astype(float)
+                    dset_s[idx] = fit_diagnostics(arr_avg, coef, design, operator, se_shot)[1]
                 local_count += 1
                 if local_count % batch_size == 0 or idx == len(chunk_indices) - 1:
                     with lock:
