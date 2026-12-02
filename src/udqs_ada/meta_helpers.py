@@ -40,7 +40,7 @@ _SCAN_SUFFIXES = ('_set_val', '_mon_val')
 
 # From sorter_schema 3 on, the filesorter writes its attributes on the controller group instead of
 # on each sorted dataset. All of them describe the run except these, which change from event to event.
-PER_EVENT_GROUP_ATTRS = ('proc_time', 'rep_rate', 'timestamp', 'position',
+PER_EVENT_GROUP_ATTRS = ('proc_time', 'rep_rate', 'timestamp', 'position', 'REF: Average', 'REF: STD',
                          'moving_shots_dropped', 'shots_to_previous_event', 'shots_from_next_event')
 
 

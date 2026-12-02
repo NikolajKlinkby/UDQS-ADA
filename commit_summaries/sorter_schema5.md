@@ -31,7 +31,7 @@ path as before.
      - values that change within a run (first, middle and last event of every file) are named in `ada_varying_attrs`, with a warning;
      - `pumped_member` comes from `pumped_state`;
      - the model takes `bin_offset` (and the `bins_per_turn` check) from the data.
-   - **Per-event values stay per-event datasets:** `moving_shots_dropped`, `shots_to_previous_event`, `shots_from_next_event`, `proc_time`, `rep_rate`, `timestamp`, `position`.
+   - **Per-event values stay per-event datasets:** `moving_shots_dropped`, `shots_to_previous_event`, `shots_from_next_event`, `proc_time`, `rep_rate`, `timestamp`, `position`, and the reference level `REF: Average` / `REF: STD` (written by the filesorter before sorter_schema 3 and requested back, see the board).
    - **New attributes from later filesorters** are carried and checked without an ADA change. A new per-event value would be reported as not constant until it is added to `PER_EVENT_GROUP_ATTRS`.
 2. **Shot statistics** (`scan_helpers.py`: `is_bin_stats`, `shot_stats`).
    - `bin_n` / `bin_std` are never reduced or modelled, and an explicit request is refused.
