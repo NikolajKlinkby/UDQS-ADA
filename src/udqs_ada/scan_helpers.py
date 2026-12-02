@@ -1,6 +1,7 @@
 import h5py as h5
 import numpy as np
 import os
+import re
 import gc
 import psutil
 import dask.array as da
@@ -32,16 +33,52 @@ def pair_name(arr):
 
 
 def is_bin_stats(path):
-    """True for the per-bin shot statistics datasets (controller subgroup 'bin_stats'): not signals,
-    so they are never averaged or modelled themselves."""
-    return '/bin_stats/' in '/' + path.strip('/') + '/'
+    """True for the filesorter's per-bin shot statistics: the subgroup 'bin_stats' (sorter_schema 2)
+    and the controller datasets 'bin_n', 'bin_std' (sorter_schema >= 3). They are not signals, so
+    they are never averaged or modelled themselves."""
+    path = '/' + path.strip('/')
+    return '/bin_stats/' in path + '/' or path.rsplit('/', 1)[-1] in ('bin_n', 'bin_std')
 
 
 def bin_stats_paths(arr):
-    """Paths of the shot counts and standard deviations belonging to an array:
+    """Paths of the shot counts and standard deviations belonging to an array (sorter_schema 2):
     'G/X' -> ('G/bin_stats/X_n', 'G/bin_stats/X_std')."""
     parent, name = ('/' + arr.lstrip('/')).rsplit('/', 1)
     return parent + '/bin_stats/' + name + '_n', parent + '/bin_stats/' + name + '_std'
+
+
+class _StatsView:
+    """One channel and chopper state of 'bin_n' / 'bin_std' (events, state, channel, bin), read
+    like a dataset of shape (events, bin)."""
+    def __init__(self, dset, state, channel):
+        self.dset, self.state, self.channel = dset, state, channel
+        self.shape = dset.shape[:1] + dset.shape[3:]
+        self.dtype = dset.dtype
+
+    def __getitem__(self, sel):
+        return np.asarray(self.dset[sel])[:, self.state, self.channel]
+
+
+def shot_stats(f, arr):
+    """(counts, std) of the shots in the bins of array `arr` of the virtual file f, each read like
+    a dataset of the array's shape, or None if there are none:
+    - sorter_schema 2: 'G/bin_stats/X_n' and '_std';
+    - sorter_schema >= 3: 'G/bin_n' and 'G/bin_std', for the channel and state of 'G/CH<c> S1' or
+      '!S1' (channels in the attribute bin_channels; not used if it changes within the run)."""
+    pn, ps = bin_stats_paths(arr)
+    if pn in f and ps in f:
+        return f[pn], f[ps]
+    parent, name = ('/' + arr.lstrip('/')).rsplit('/', 1)
+    m = re.fullmatch(r'CH(\d+) (!?S1)', name)
+    if m is None or parent + '/bin_n' not in f or parent + '/bin_std' not in f:
+        return None
+    attrs = f[arr].attrs
+    varying = [x.decode() if isinstance(x, bytes) else str(x) for x in np.atleast_1d(attrs.get('ada_varying_attrs', []))]
+    channels = [int(c) for c in np.atleast_1d(attrs.get('bin_channels', []))]
+    if 'bin_channels' in varying or int(m.group(1)) not in channels:
+        return None
+    state, channel = ('S1', '!S1').index(m.group(2)), channels.index(int(m.group(1)))
+    return _StatsView(f[parent + '/bin_n'], state, channel), _StatsView(f[parent + '/bin_std'], state, channel)
 
 
 def shot_variance(data, n, std, op=None, ref=None, n_ref=None, std_ref=None):
@@ -136,9 +173,9 @@ def process_chunk(chunk_idx, chunk_indices, step_events, arr, remaining_idx, vir
         # the shot-noise standard error of each mean, '<name>_shot_err' (mean mode)
         stats = None
         if not sum_mode:
-            paths = [bin_stats_paths(a) for a in (arr[:2] if ref_arr_available else [arr])]
-            if all(p in f_in and f_in[p].shape == _data_shape for pair in paths for p in pair):
-                stats = [(f_in[pn], f_in[ps]) for pn, ps in paths]
+            found = [shot_stats(f_in, a) for a in (arr[:2] if ref_arr_available else [arr])]
+            if all(x is not None and x[0].shape == _data_shape and x[1].shape == _data_shape for x in found):
+                stats = found
                 f_tmp_shot = f_tmp.create_dataset(f"{arr_name}_shot_err", shape=data_shape, dtype='f', chunks=chunk_shape)
         stats_batch = None
 

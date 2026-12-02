@@ -38,6 +38,28 @@ MEMBER_ATTRS = 'member_attrs'          # pair dataset attribute: attributes stor
 _SCAN_ATTRS = ('scan_step', 'scan_cycle')
 _SCAN_SUFFIXES = ('_set_val', '_mon_val')
 
+# From sorter_schema 3 on, the filesorter writes its attributes on the controller group instead of
+# on each sorted dataset. All of them describe the run except these, which change from event to event.
+PER_EVENT_GROUP_ATTRS = ('proc_time', 'rep_rate', 'timestamp', 'position',
+                         'moving_shots_dropped', 'shots_to_previous_event', 'shots_from_next_event')
+
+
+def sorter_constants(grp_attrs):
+    """Names of the run-constant attributes of a controller group sorted with sorter_schema >= 3:
+    they belong to its sorted datasets. Empty for any other group."""
+    try:
+        schema = int(grp_attrs.get('sorter_schema', 0))
+    except (TypeError, ValueError):
+        return set()
+    if schema < 3:
+        return set()
+    return {k for k in grp_attrs.keys() if k not in PER_EVENT_GROUP_ATTRS}
+
+
+def is_sorted_dataset(name):
+    """A dataset the filesorter made, one per channel and chopper state: 'CH1 S1', 'CH1 !S1'."""
+    return name.endswith(' S1') or name.endswith(' !S1')
+
 
 # ====================================================================== attribute values
 def attr_items(obj):
@@ -104,12 +126,18 @@ def _snapshot(f, event_key):
         grp = event[group]
         if not isinstance(grp, h5.Group):
             continue
+        constants = sorter_constants(grp.attrs)
+        group_items = [it for it in attr_items(grp) if it[0] in constants]
         for name in grp.keys():
             obj = grp[name]
             if isinstance(obj, h5.Dataset):
                 # attributes of a data set that ADA turns into a virtual dataset
                 for k, v, dt in attr_items(obj):
                     snap[('dset', group + '/' + name, k)] = (v, dt)
+                # sorter_schema >= 3: the filesorter's attributes, kept on the group
+                if group_items and is_sorted_dataset(name):
+                    for k, v, dt in group_items:
+                        snap[('dset', group + '/' + name, k)] = (v, dt)
             elif isinstance(obj, h5.Group) and name != BIN_STATS:
                 # a settings subgroup such as config: copied whole (bin_stats is per-event data)
                 def visit(rel, item, base=group + '/' + name):

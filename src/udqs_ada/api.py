@@ -28,7 +28,7 @@ from .scan_helpers import (
     pair_name,
     pair_operation,
     is_bin_stats,
-    bin_stats_paths,
+    shot_stats,
 )
 from .model_helpers import process_model_chunk, angle_grid_values, coefficient_keys
 from .limits import ensure_open_file_limit
@@ -84,6 +84,19 @@ def pumped_member(f, records, a, b):
     return None, ''
 
 
+def warn_ref_normalized(f, records, a, b):
+    """Warn if the ratio a / b divides a channel the filesorter already divided by its reference
+    channel (attribute ref_normalized, sorter_schema >= 4) by another channel."""
+    ch = [re.match(r'CH(\d+) ', x.rsplit('/', 1)[-1]) for x in (a, b)]
+    if ch[0] is None or ch[1] is None or ch[0].group(1) == ch[1].group(1):
+        return
+    done = merged_items(source_attrs(f, a, records))[0]
+    normalized = [int(c) for k, v, dt in done if k == 'ref_normalized' for c in np.atleast_1d(v)]
+    if int(ch[0].group(1)) in normalized:
+        warnings.warn(f'{a} was already divided by the reference channel in the filesorter (ref_normalized); '
+                      f'dividing it by {b} normalizes it twice', stacklevel=3)
+
+
 def match_pairs(arrays, pairs):
     """[a, b] pairs of arrays that differ only by the two strings of a pair, e.g. 'X !S1' and
     'X S1' for ['!S1', 'S1'] (the matching reference_arrays always used)."""
@@ -136,9 +149,14 @@ def create_virtual_file(runnr, dataDir, fileprefix='File', overwrite=None, n_wor
         default the first, middle and last event of every raw file are
         compared. True compares every event (about 1 ms per dataset and
         event, e.g. 1.5 minutes for 16,000 events with 6 datasets each).
-    Raw datasets in a controller's 'bin_stats' subgroup (per-bin shot counts
-    and standard deviations) become virtual datasets like the others; they
-    are used for shot-level errors and never averaged as signals.
+    The filesorter's per-bin shot counts and standard deviations (the
+    controller subgroup 'bin_stats' of sorter_schema 2; the datasets 'bin_n',
+    'bin_std' from sorter_schema 3 on) become virtual datasets like the others;
+    they are used for shot-level errors and never averaged as signals.
+    From sorter_schema 3 on the filesorter writes its attributes on the
+    controller group: the run constants among them are put on its sorted
+    datasets ('CH1 S1', ...), as sorter_schema 2 had them, and no longer become
+    per-event datasets; per-event values (moving_shots_dropped, ...) still do.
 
     Returns:
     - int
@@ -308,10 +326,10 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
         In mean mode every '<name>_mean' comes with '<name>_std' (scatter of the
         events kept by the outlier filter, divisor n) and '<name>_n' (number of
         events kept, per element), so '<name>_std / sqrt(<name>_n - 1)' is the
-        standard error. If the raw files have the filesorter's 'bin_stats'
-        (shot counts and standard deviations per bin), '<name>_shot_err' is the
-        shot-noise standard error of each mean, combined over the kept events;
-        the 'bin_stats' datasets are not averaged themselves.
+        standard error. If the raw files have the filesorter's shot counts and
+        standard deviations per bin ('bin_stats', or 'bin_n' / 'bin_std'),
+        '<name>_shot_err' is the shot-noise standard error of each mean,
+        combined over the kept events; the statistics are not averaged themselves.
         Every dataset carries the attributes of its source data (e.g. the
         filesorter's). For a pair, attributes that differ between the two
         members (e.g. 'chopper_state') are stored as [first, second] arrays in
@@ -362,7 +380,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
                 expanded_arrays.extend(list_h5_datasets(f, arr))
             elif obj_type is not None and issubclass(obj_type, h5.Dataset) and not internal:
                 if is_bin_stats(arr):
-                    raise ValueError(f"{arr} holds shot statistics (bin_stats), which are not averaged as signals")
+                    raise ValueError(f"{arr} holds shot statistics, which are not averaged as signals")
                 expanded_arrays.append('/' + arr.lstrip('/'))
             else:
                 raise ValueError(f"Invalid array/group path: {arr}")
@@ -460,6 +478,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             idx, how = pumped_member(f, records, pair[0], pair[1])
             if idx is not None:
                 pumped[pair_name(pair)] = (pair[idx], how)
+            warn_ref_normalized(f, records, pair[0], pair[1])
     paired = {x for pair in ratio_pairs + diff_pairs for x in pair[:2]}
     if not keep_pair_members:
         arrays = [arr for arr in arrays if arr not in paired]      # as before: only the pair
@@ -531,7 +550,7 @@ def compute_scan_avg(runnr, dataDir, arrays, n_std_filter=1.0, use_mask=None, me
             for name in (arr[:2] if isinstance(arr, (list, tuple)) else [arr]):
                 if f[name].ndim > 1:
                     row_bytes = max(row_bytes, int(np.prod(f[name].shape[1:])) * 8)
-                has_stats = has_stats or bin_stats_paths(name)[0] in f
+                has_stats = has_stats or shot_stats(f, name) is not None
     block_mem = largest_step * row_bytes / (1024 ** 2)
     # ... plus the batch of events a worker reads at once (the array and its reference array,
     # and their shot counts and standard deviations if there are any)

@@ -5,7 +5,8 @@ from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 from multiprocessing import get_context
 
-from .meta_helpers import BIN_STATS, RUN_METADATA, collect_run_metadata, merge_attr_lists, write_run_metadata
+from .meta_helpers import (BIN_STATS, RUN_METADATA, collect_run_metadata, merge_attr_lists, sorter_constants,
+                           write_run_metadata)
 
 def progress_bar(iteration, total, prefix='', length=50, every=100):
     if iteration % every == 0 or iteration == total:
@@ -140,7 +141,11 @@ def process_event_group(f, file, key, common_fields, vsource_lists, abs_file=Non
             elif field == 'timestamp':
                 vsource_lists[group+'/'+field].append(np.array([value], dtype=h5.string_dtype(encoding='utf-8')))
 
+        # the run constants of a sorted group (sorter_schema >= 3) go onto its datasets instead
+        constants = sorter_constants(grp_attrs)
         for attr_key, attr_value in grp_attrs.items():
+            if attr_key in constants:
+                continue
             if group + '/' + attr_key not in vsource_lists:
                 vsource_lists[group + '/' + attr_key] = []
             if isinstance(attr_value, (str, bytes)):
